@@ -2,17 +2,25 @@
   "name": "visuals_project",
   "version": "0.1.0",
   "private": true,
- "scripts": {
-  "dev": "next dev",
-  "build": "next build",
-  "start": "next start",
-  "lint": "next lint"
-},
+  "scripts": {
+    "dev": "next dev -p 0",
+    "build": "next build",
+    "start": "next start",
+    "lint": "next lint",
+    "kill:dev": "lsof -ti tcp:3000,3001,3006,3010 | xargs kill -9 || true"
+  },
   "dependencies": {
     "next": "16.1.1",
     "react": "19.2.3",
     "react-dom": "19.2.3",
-    "three": "^0.182.0"
+    "three": "0.182.0",
+    "wiggle": "^0.0.17"
+  },
+  "overrides": {
+    "three": "0.182.0",
+    "wiggle": {
+      "three": "0.182.0"
+    }
   },
   "devDependencies": {
     "@tailwindcss/postcss": "^4",

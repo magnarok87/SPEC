@@ -1,235 +1,1057 @@
-html, body {
-  height: 100%;
-}
-
-body {
+/* Global full-height support for full-screen canvas */
+html, body, #__next {
   margin: 0;
-  background: #06060a;
-  color: rgba(255, 255, 255, 0.92);
-  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono",
-    "Courier New", monospace;
+  padding: 0;
+  width: 100%;
+  height: 100%;
+  font-family: var(--font-inter), -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif, "Apple Color Emoji", "Segoe UI Emoji", "Segoe UI Symbol";
 }
 
+/* ==========================================================================
+   UI Style system (themes) - driven by CSS variables
+   ========================================================================== */
 
-.playRoot {
-  min-height: 100vh;
-  background: #06060a;
-  color: rgba(255, 255, 255, 0.92);
-  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono",
-    "Courier New", monospace;
+body.ui-style-base {
+  --ui-bg: #07070a;
+  /* Two-layer material system */
+  --panel-bg: rgba(255, 255, 255, 0.03); /* Outer card: translucent */
+  --panel-blur: 10px; /* Outer card blur */
+  --surface-bg: rgba(0, 0, 0, 0.25); /* Inner surface: darker, less transparent */
+  --surface-blur: 0px; /* Inner: no blur */
+  --plot-bg: rgba(0, 0, 0, 0.28); /* Waveform/plot area: translucent */
+  --plot-blur: 0px; /* Plot: no blur */
+  /* Legacy aliases for compatibility */
+  --ui-panel-bg: var(--panel-bg);
+  --ui-panel-bg-2: rgba(255, 255, 255, 0.05);
+  --ui-text: white;
+  --ui-muted: rgba(255, 255, 255, 0.75);
+  --ui-muted-2: rgba(255, 255, 255, 0.85);
+  --ui-accent: rgb(255, 78, 66);
+  --ui-accent-rgba: rgba(255, 78, 66, 0.95);
+  --ui-border: rgba(255, 255, 255, 0.10);
+  --ui-border-2: rgba(255, 255, 255, 0.15);
+  --ui-border-3: rgba(255, 255, 255, 0.08);
+  --ui-shadow: 0 10px 30px rgba(0, 0, 0, 0.25);
+  --ui-radius: 12px;
+  --ui-radius-sm: 10px;
+  --ui-radius-xs: 4px;
+  --ui-gap: 12px;
+  
+  /* Typography: Modern clean sans-serif */
+  --ui-font-family: var(--font-inter), -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  --ui-font-weight-base: 400;
+  --ui-font-weight-heading: 700;
+  --ui-letter-spacing-base: 0em;
+  --ui-letter-spacing-heading: 0.02em;
+  --ui-text-transform: none;
+  --ui-font-size-heading: 1em;
+  --ui-line-height-base: 1.5;
+  --ui-line-height-heading: 1.3;
+  --ui-text-shadow: none;
+  
+  /* Waveform: Clean modern minimal (uses plot-bg variable) */
+  --wf-bg: var(--plot-bg);
+  --wf-border: rgba(255, 255, 255, 0.08);
+  --wf-line-color: rgba(255, 78, 66, 0.92);
+  --wf-bar-color: rgba(255, 78, 66, 0.95);
+  --wf-grid-color: rgba(255, 255, 255, 0.06);
+  --wf-line-thickness: 1;
+  --wf-bar-thickness: 1;
+  --wf-opacity: 1;
+  --wf-blur: 0;
+  --wf-contrast: 1;
+  --wf-brightness: 1;
+  --wf-image-rendering: auto;
+  --wf-grid-visible: 1;
+  
+  /* VU Meter: Professional analog */
+  --vu-bg: #07070a;
+  --vu-arc-color-0: rgba(200, 160, 100, 0.4);
+  --vu-arc-color-50: rgba(240, 235, 220, 0.6);
+  --vu-arc-color-100: rgba(255, 120, 80, 0.6);
+  --vu-needle-color: rgba(255, 240, 220, 0.95);
+  --vu-needle-glow: rgba(255, 240, 220, 0.3);
+  --vu-label-color: rgba(200, 190, 175, 0.6);
+  --vu-value-color: rgba(240, 235, 220, 0.8);
+  --vu-tick-color-major: rgba(240, 235, 220, 0.5);
+  --vu-tick-color-minor: rgba(200, 180, 150, 0.3);
+  
+  /* Toggle/Checkbox colors */
+  --toggle-accent: rgb(255, 78, 66);
+  --toggle-accent-checked: rgb(255, 78, 66);
+  --toggle-bg: rgba(255, 255, 255, 0.03);
+  --toggle-bg-checked: rgba(255, 78, 66, 0.16);
+  --toggle-border: rgba(255, 255, 255, 0.10);
+  --toggle-border-checked: rgba(255, 78, 66, 0.3);
+  --toggle-text: rgba(255, 255, 255, 0.75);
+  --toggle-text-checked: rgba(255, 255, 255, 0.9);
 }
 
-.stage {
+/* BASE: Waveform styling - clean modern minimal */
+body.ui-style-base .ui-waveform,
+body.ui-style-base .ui-waveform canvas,
+body.ui-style-base .ui-waveform-param,
+body.ui-style-base .ui-waveform-param canvas {
+  image-rendering: var(--wf-image-rendering) !important;
+  filter: contrast(var(--wf-contrast)) brightness(var(--wf-brightness)) !important;
+  opacity: var(--wf-opacity) !important;
+}
+
+/* BASE: Two-layer material system - outer panels (translucent + blur) */
+body.ui-style-base .uiTopLeft > div > div > div > div,
+body.ui-style-base .uiRight > div > div > div > div,
+body.ui-style-base .uiTopCenter > div,
+body.ui-style-base .uiBottomCenter > div > div {
+  background: var(--panel-bg) !important;
+  backdrop-filter: blur(var(--panel-blur)) !important;
+  -webkit-backdrop-filter: blur(var(--panel-blur)) !important;
+}
+
+/* BASE: Inner surfaces (darker, no blur) - override inline styles */
+body.ui-style-base .param-feature-item,
+body.ui-style-base [style*="background: rgba(0,0,0,0.25)"] {
+  background: var(--surface-bg) !important;
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+}
+
+/* BASE: Remove blur from nested elements inside cards (override inline styles) */
+body.ui-style-base .uiTopLeft > div > div > div > div [style*="backdropFilter"],
+body.ui-style-base .uiTopLeft > div > div > div > div [style*="backdrop-filter"],
+body.ui-style-base .uiRight > div > div > div > div [style*="backdropFilter"],
+body.ui-style-base .uiRight > div > div > div > div [style*="backdrop-filter"],
+body.ui-style-base .uiTopCenter > div [style*="backdropFilter"],
+body.ui-style-base .uiTopCenter > div [style*="backdrop-filter"],
+body.ui-style-base .uiBottomCenter > div > div [style*="backdropFilter"],
+body.ui-style-base .uiBottomCenter > div > div [style*="backdrop-filter"] {
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+}
+
+/* BASE: Waveform plot area (translucent, no blur) */
+body.ui-style-base .ui-waveform {
+  background: var(--plot-bg) !important;
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+}
+
+/* BASE: VU Meter styling - professional analog */
+body.ui-style-base .ui-vu-meter {
+  /* Colors read from variables automatically */
+}
+
+/* BASE: Toggle/Checkbox styling */
+body.ui-style-base input[type="checkbox"].ui-toggle,
+body.ui-style-base input[type="checkbox"] {
+  accent-color: var(--toggle-accent) !important;
+}
+
+/* BASE: Label background when checkbox is checked */
+body.ui-style-base label:has(input[type="checkbox"].ui-toggle:checked) {
+  background: var(--toggle-bg-checked) !important;
+  border-color: var(--toggle-border-checked) !important;
+}
+
+/* FUTURE style - aviation instrumentation / technical dossier aesthetic */
+body.ui-style-future {
+  /* Color palette: monochrome instrument panel */
+  --ui-bg: #0a0a0a; /* Near-black background */
+  /* Two-layer material system */
+  --panel-bg: rgba(220, 220, 220, 0.04); /* Outer card: translucent */
+  --panel-blur: 0px; /* FUTURE: no blur (matte screen) */
+  --surface-bg: rgba(0, 0, 0, 0.3); /* Inner surface: darker, less transparent */
+  --surface-blur: 0px; /* Inner: no blur */
+  --plot-bg: rgba(5, 5, 8, 0.4); /* Waveform/plot area: translucent */
+  --plot-blur: 0px; /* Plot: no blur */
+  /* Legacy aliases for compatibility */
+  --ui-panel-bg: var(--panel-bg);
+  --ui-panel-bg-2: rgba(220, 220, 220, 0.06);
+  --ui-panel-inset: var(--surface-bg); /* Inset uses surface bg */
+  --ui-text: #e0e0e0; /* Off-white text */
+  --ui-muted: rgba(180, 180, 180, 0.6); /* Dimmed text */
+  --ui-muted-2: rgba(200, 200, 200, 0.7); /* Slightly brighter muted */
+  --ui-accent: rgba(220, 220, 220, 0.9); /* Subtle accent for active states */
+  --ui-accent-rgba: rgba(220, 220, 220, 0.9);
+  --ui-border: rgba(80, 80, 80, 0.3); /* Subtle hairline */
+  --ui-border-2: rgba(100, 100, 100, 0.4); /* Medium divider */
+  --ui-border-3: rgba(60, 60, 60, 0.25); /* Subtle separator */
+  --ui-border-section: rgba(120, 120, 120, 0.2); /* Section divider */
+  --ui-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.5), 0 0 0 1px rgba(60, 60, 60, 0.2);
+  --ui-shadow-inset: inset 0 1px 3px rgba(0, 0, 0, 0.6);
+  --ui-radius: 0px; /* Hard corners */
+  --ui-radius-sm: 0px;
+  --ui-radius-xs: 0px;
+  --ui-gap: 8px;
+  
+  /* Typography: Technical condensed stack */
+  --ui-font-family: "Arial Narrow", "Helvetica Condensed", "Roboto Condensed", "Frutiger", "DIN Condensed", Arial, sans-serif !important;
+  --ui-font-family-numeric: "Courier New", "Consolas", "Monaco", "Lucida Console", monospace !important;
+  --ui-font-weight-base: 400;
+  --ui-font-weight-heading: 600;
+  --ui-font-weight-value: 700;
+  --ui-letter-spacing-base: 0.02em;
+  --ui-letter-spacing-heading: 0.08em; /* Wide for section titles */
+  --ui-letter-spacing-label: 0.04em; /* Medium for parameter labels */
+  --ui-letter-spacing-value: 0em; /* Tight for values */
+  --ui-text-transform: uppercase;
+  --ui-font-size-section: 0.7em; /* Small section titles */
+  --ui-font-size-label: 0.75em; /* Parameter labels */
+  --ui-font-size-value: 1em; /* Values - largest */
+  --ui-font-size-heading: 0.85em; /* Card titles */
+  --ui-line-height-base: 1.4;
+  --ui-line-height-compact: 1.2; /* Tight for label/value rows */
+  --ui-text-shadow: none;
+  
+  /* Waveform: Telemetry window (uses plot-bg variable) */
+  --wf-bg: var(--plot-bg);
+  --wf-border: rgba(100, 100, 100, 0.25); /* Subtle plot frame */
+  --wf-line-color: rgba(220, 220, 220, 0.9); /* Bright telemetry line */
+  --wf-bar-color: rgba(220, 220, 220, 0.85);
+  --wf-grid-color: rgba(80, 80, 80, 0.15); /* Faint grid */
+  --wf-line-thickness: 1.5; /* Thicker line */
+  --wf-bar-thickness: 1;
+  --wf-opacity: 1;
+  --wf-blur: 0;
+  --wf-contrast: 1.1;
+  --wf-brightness: 1;
+  --wf-image-rendering: crisp-edges;
+  --wf-grid-visible: 1; /* Visible grid */
+  
+  /* VU Meter: Instrument gauge */
+  --vu-bg: rgba(15, 15, 18, 0.95);
+  --vu-arc-color-0: rgba(120, 120, 120, 0.4);
+  --vu-arc-color-50: rgba(180, 180, 180, 0.6);
+  --vu-arc-color-100: rgba(220, 220, 220, 0.8);
+  --vu-needle-color: rgba(240, 240, 240, 0.95);
+  --vu-needle-glow: rgba(220, 220, 220, 0.2);
+  --vu-label-color: rgba(160, 160, 160, 0.7);
+  --vu-value-color: rgba(220, 220, 220, 0.9);
+  --vu-tick-color-major: rgba(180, 180, 180, 0.5);
+  --vu-tick-color-minor: rgba(120, 120, 120, 0.3);
+  
+  /* Toggle/Checkbox colors - monochrome instrument */
+  --toggle-accent: rgba(220, 220, 220, 0.9);
+  --toggle-accent-checked: rgba(220, 220, 220, 0.9);
+  --toggle-bg: rgba(220, 220, 220, 0.03);
+  --toggle-bg-checked: rgba(180, 180, 180, 0.08);
+  --toggle-border: rgba(100, 100, 100, 0.4);
+  --toggle-border-checked: rgba(180, 180, 180, 0.5);
+  --toggle-text: rgba(180, 180, 180, 0.6);
+  --toggle-text-checked: rgba(220, 220, 220, 0.9);
+  
+  /* Apply base typography */
+  font-family: var(--ui-font-family) !important;
+  letter-spacing: var(--ui-letter-spacing-base);
+  line-height: var(--ui-line-height-base);
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  text-rendering: optimizeLegibility;
+  text-shadow: var(--ui-text-shadow);
+}
+
+/* FUTURE: Technical font on all elements */
+body.ui-style-future *,
+body.ui-style-future *::before,
+body.ui-style-future *::after {
+  font-family: var(--ui-font-family) !important;
+  letter-spacing: var(--ui-letter-spacing-base) !important;
+  line-height: var(--ui-line-height-base) !important;
+}
+
+/* FUTURE: Typography Hierarchy - Section Titles / Card Titles */
+body.ui-style-future [style*="fontWeight: 700"],
+body.ui-style-future [style*="font-weight: 700"],
+body.ui-style-future h1,
+body.ui-style-future h2,
+body.ui-style-future h3,
+body.ui-style-future h4,
+body.ui-style-future h5,
+body.ui-style-future h6 {
+  text-transform: uppercase !important;
+  letter-spacing: var(--ui-letter-spacing-heading) !important;
+  font-size: var(--ui-font-size-section) !important;
+  font-weight: var(--ui-font-weight-heading) !important;
+  line-height: var(--ui-line-height-compact) !important;
+  color: var(--ui-muted) !important;
+  opacity: 0.7 !important;
+}
+
+/* FUTURE: Parameter Labels (uppercase, smaller, dimmer) */
+body.ui-style-future .param-label-row > div:first-child,
+body.ui-style-future .param-feature-item > div:first-child {
+  text-transform: uppercase !important;
+  letter-spacing: var(--ui-letter-spacing-label) !important;
+  font-size: var(--ui-font-size-label) !important;
+  font-weight: var(--ui-font-weight-base) !important;
+  color: var(--ui-muted) !important;
+  opacity: 0.75 !important;
+}
+
+/* FUTURE: Values / Numbers (largest, boldest, tabular) */
+body.ui-style-future [style*="fontFamily: monospace"],
+body.ui-style-future [style*="font-family: monospace"],
+body.ui-style-future code,
+body.ui-style-future .param-value,
+body.ui-style-future input[type="number"],
+body.ui-style-future input[type="text"] {
+  font-family: var(--ui-font-family-numeric) !important;
+  font-size: var(--ui-font-size-value) !important;
+  font-weight: var(--ui-font-weight-value) !important;
+  letter-spacing: var(--ui-letter-spacing-value) !important;
+  font-variant-numeric: tabular-nums !important;
+  color: var(--ui-text) !important;
+  text-transform: none !important;
+}
+
+/* FUTURE: Force hard corners everywhere (override inline border-radius) */
+body.ui-style-future *,
+body.ui-style-future *::before,
+body.ui-style-future *::after {
+  border-radius: 0 !important;
+}
+
+/* FUTURE: Remove all backdrop blur and modern effects */
+body.ui-style-future [style*="backdropFilter"],
+body.ui-style-future [style*="backdrop-filter"] {
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+}
+
+/* FUTURE: Two-layer material system - outer panels (translucent, no blur) */
+body.ui-style-future .uiTopLeft > div > div > div > div,
+body.ui-style-future .uiRight > div > div > div > div,
+body.ui-style-future .uiTopCenter > div,
+body.ui-style-future .uiBottomCenter > div > div {
   position: relative;
-  height: 100vh;
-  overflow: hidden;
+  border: 1px solid var(--ui-border) !important;
+  border-radius: 0 !important;
+  box-shadow: var(--ui-shadow-inset) !important;
+  background: var(--panel-bg) !important;
+  backdrop-filter: blur(var(--panel-blur)) !important;
+  -webkit-backdrop-filter: blur(var(--panel-blur)) !important;
 }
 
-/* HUD overlay sits on top of the canvas */
-.hud {
+/* FUTURE: Section dividers - stronger than container borders */
+body.ui-style-future [style*="borderTop"],
+body.ui-style-future [style*="border-top"] {
+  border-top-color: var(--ui-border-section) !important;
+  border-top-width: 1px !important;
+}
+
+/* FUTURE: Inner surfaces (darker, no blur) */
+body.ui-style-future .param-feature-item {
+  background: var(--surface-bg) !important;
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+}
+
+/* FUTURE: Remove blur from nested elements inside cards (override inline styles) */
+body.ui-style-future .uiTopLeft > div > div > div > div [style*="backdropFilter"],
+body.ui-style-future .uiTopLeft > div > div > div > div [style*="backdrop-filter"],
+body.ui-style-future .uiRight > div > div > div > div [style*="backdropFilter"],
+body.ui-style-future .uiRight > div > div > div > div [style*="backdrop-filter"],
+body.ui-style-future .uiTopCenter > div [style*="backdropFilter"],
+body.ui-style-future .uiTopCenter > div [style*="backdrop-filter"],
+body.ui-style-future .uiBottomCenter > div > div [style*="backdropFilter"],
+body.ui-style-future .uiBottomCenter > div > div [style*="backdrop-filter"] {
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+}
+
+/* FUTURE: Waveform plot area (translucent, no blur) */
+body.ui-style-future .ui-waveform {
+  background: var(--plot-bg) !important;
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+}
+
+/* FUTURE: Matte screen feel - soft vignette on panels */
+body.ui-style-future .uiTopLeft > div > div > div > div::before,
+body.ui-style-future .uiRight > div > div > div > div::before,
+body.ui-style-future .uiTopCenter > div::before,
+body.ui-style-future .uiBottomCenter > div > div::before {
+  content: "";
   position: absolute;
   inset: 0;
-  pointer-events: none; /* allow orbit controls interaction */
+  pointer-events: none;
+  opacity: 0.3;
+  background: radial-gradient(ellipse at center, transparent 0%, rgba(0, 0, 0, 0.15) 100%);
+  z-index: 1;
 }
 
-/* Allow interactions in panels */
-.hud input,
-.hud button,
-.hud a,
-.rightCol,
-.topbar,
-.terminal {
+/* FUTURE: Alignment - consistent line-height for label/value rows */
+body.ui-style-future .param-label-row,
+body.ui-style-future [style*="justifyContent: space-between"] {
+  line-height: var(--ui-line-height-compact) !important;
+  align-items: baseline !important;
+}
+
+/* FUTURE: Label/value alignment - ensure consistent baseline */
+body.ui-style-future .param-label-row > div,
+body.ui-style-future .param-label-row > label,
+body.ui-style-future .param-label-row > span {
+  display: inline-flex !important;
+  align-items: baseline !important;
+  vertical-align: baseline !important;
+}
+
+/* FUTURE: Input/select/button styling - instrument controls */
+body.ui-style-future input[type="range"],
+body.ui-style-future input[type="text"],
+body.ui-style-future input[type="number"],
+body.ui-style-future select,
+body.ui-style-future button {
+  border: 1px solid var(--ui-border-2) !important;
+  border-radius: 0 !important;
+  background: var(--ui-panel-inset) !important;
+  color: var(--ui-text) !important;
+  font-family: inherit !important;
+  box-shadow: var(--ui-shadow-inset) !important;
+}
+
+body.ui-style-future input[type="range"] {
+  accent-color: var(--ui-accent) !important;
+}
+
+body.ui-style-future select {
+  background-color: var(--ui-panel-inset) !important;
+}
+
+body.ui-style-future button {
+  border: 1px solid var(--ui-border-2) !important;
+  background: var(--ui-panel-inset) !important;
+  color: var(--ui-text) !important;
+  box-shadow: var(--ui-shadow-inset) !important;
+}
+
+body.ui-style-future button:hover {
+  background: var(--ui-panel-bg-2) !important;
+  border-color: var(--ui-border-2) !important;
+}
+
+/* FUTURE: Dropdown/details styling */
+body.ui-style-future details summary {
+  border: 1px solid var(--ui-border-2) !important;
+  border-radius: 0 !important;
+  background: var(--ui-panel-inset) !important;
+  color: var(--ui-text) !important;
+  font-family: inherit !important;
+  box-shadow: var(--ui-shadow-inset) !important;
+}
+
+body.ui-style-future details[open] > div {
+  border: 1px solid var(--ui-border) !important;
+  border-radius: 0 !important;
+  background: var(--ui-panel-bg) !important;
+  box-shadow: var(--ui-shadow-inset) !important;
+}
+
+/* FUTURE: Waveform styling - telemetry window */
+body.ui-style-future .ui-waveform,
+body.ui-style-future .ui-waveform canvas,
+body.ui-style-future .ui-waveform-param,
+body.ui-style-future .ui-waveform-param canvas {
+  image-rendering: var(--wf-image-rendering) !important;
+  filter: contrast(var(--wf-contrast)) brightness(var(--wf-brightness)) !important;
+  opacity: var(--wf-opacity) !important;
+  border: 1px solid var(--wf-border) !important;
+  background: var(--wf-bg) !important;
+  box-shadow: inset 0 0 0 1px rgba(60, 60, 60, 0.2) !important;
+}
+
+/* FUTURE: Remove backdrop blur */
+body.ui-style-future [style*="backdropFilter"],
+body.ui-style-future [style*="backdrop-filter"] {
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+}
+
+/* FUTURE: Speed display and numeric values - tabular numerals */
+body.ui-style-future [style*="fontFamily: monospace"],
+body.ui-style-future [style*="font-family: monospace"],
+body.ui-style-future code,
+body.ui-style-future input[type="number"],
+body.ui-style-future input[type="text"] {
+  font-variant-numeric: tabular-nums !important;
+}
+
+/* FUTURE: Numeric spans in monospace contexts */
+body.ui-style-future [style*="fontFamily: monospace"] span,
+body.ui-style-future [style*="font-family: monospace"] span,
+body.ui-style-future [style*="fontFamily: monospace"] div,
+body.ui-style-future [style*="font-family: monospace"] div {
+  font-variant-numeric: tabular-nums !important;
+  font-weight: var(--ui-font-weight-value) !important;
+  color: var(--ui-text) !important;
+}
+
+/* FUTURE: Animation speed label/value alignment */
+body.ui-style-future [style*="justifyContent: space-between"] {
+  align-items: baseline !important;
+}
+
+/* FUTURE: VU Meter styling - instrument gauge */
+body.ui-style-future .ui-vu-meter {
+  /* Colors read from variables automatically */
+}
+
+/* FUTURE: Toggle/Checkbox styling - monochrome instrument */
+body.ui-style-future input[type="checkbox"].ui-toggle,
+body.ui-style-future input[type="checkbox"] {
+  accent-color: var(--toggle-accent) !important;
+}
+
+/* FUTURE: Label background when checkbox is checked */
+body.ui-style-future label:has(input[type="checkbox"].ui-toggle:checked) {
+  background: var(--toggle-bg-checked) !important;
+  border-color: var(--toggle-border-checked) !important;
+}
+
+/* RETRO style - CRT/terminal/cyberpunk dossier aesthetic */
+body.ui-style-retro {
+  /* Color palette: warm near-black, cold violet/blue phosphor */
+  --ui-bg: #0a0809; /* Warm dirty black (CRT shadow) */
+  /* Two-layer material system */
+  --panel-bg: rgba(160, 200, 255, 0.04); /* Outer card: translucent */
+  --panel-blur: 0px; /* RETRO: no blur (CRT screen) */
+  --surface-bg: rgba(0, 0, 0, 0.3); /* Inner surface: darker, less transparent */
+  --surface-blur: 0px; /* Inner: no blur */
+  --plot-bg: rgba(5, 4, 8, 0.4); /* Waveform/plot area: translucent */
+  --plot-blur: 0px; /* Plot: no blur */
+  /* Legacy aliases for compatibility */
+  --ui-panel-bg: var(--panel-bg);
+  --ui-panel-bg-2: rgba(160, 200, 255, 0.06);
+  --ui-text: #a0c0ff; /* Cold violet-blue phosphor */
+  --ui-muted: rgba(140, 180, 255, 0.65); /* Dimmed phosphor */
+  --ui-muted-2: rgba(150, 190, 255, 0.75); /* Brighter muted phosphor */
+  --ui-accent: #80c0ff; /* Brighter phosphor highlight (active states) */
+  --ui-accent-rgba: rgba(128, 192, 255, 0.9);
+  --ui-border: rgba(128, 192, 255, 0.25); /* Phosphor frame lines */
+  --ui-border-2: rgba(128, 192, 255, 0.35); /* Stronger grid lines */
+  --ui-border-3: rgba(128, 192, 255, 0.15); /* Subtle separators */
+  --ui-shadow: inset 0 0 0 1px rgba(128, 192, 255, 0.15), 0 0 8px rgba(128, 192, 255, 0.1);
+  --ui-radius: 0px; /* Hard corners - terminal grids */
+  --ui-radius-sm: 0px;
+  --ui-radius-xs: 0px;
+  --ui-gap: 8px;
+  
+  /* Typography: Hard monospace bitmap terminal aesthetic */
+  --ui-font-family: "Courier New", Courier, "Liberation Mono", "DejaVu Sans Mono", "Bitstream Vera Sans Mono", "Consolas", "Monaco", "Lucida Console", monospace !important;
+  --ui-font-weight-base: 500; /* Slightly heavier for bitmap feel */
+  --ui-font-weight-heading: 600; /* Bolder headings */
+  --ui-letter-spacing-base: 0.04em; /* Tighter monospace */
+  --ui-letter-spacing-heading: 0.06em; /* Wider for emphasis */
+  --ui-text-transform: uppercase; /* Always uppercase */
+  --ui-font-size-heading: 0.9em; /* Slightly smaller, compact */
+  --ui-line-height-base: 1.3; /* Very tight, compact */
+  --ui-line-height-heading: 1.2; /* Extremely tight headings */
+  --ui-text-shadow: 0 0 2px rgba(128, 192, 255, 0.3), 0 0 4px rgba(128, 192, 255, 0.1); /* Phosphor glow */
+  
+  /* Waveform: Telemetry - grid-heavy, pixel/dither, phosphor line (uses plot-bg variable) */
+  --wf-bg: var(--plot-bg);
+  --wf-border: rgba(128, 192, 255, 0.3);
+  --wf-line-color: rgba(128, 192, 255, 0.95); /* Bright phosphor */
+  --wf-bar-color: rgba(128, 192, 255, 0.90);
+  --wf-grid-color: rgba(128, 192, 255, 0.15); /* Visible grid */
+  --wf-line-thickness: 1;
+  --wf-bar-thickness: 1;
+  --wf-opacity: 1;
+  --wf-blur: 0;
+  --wf-contrast: 1.2; /* High contrast */
+  --wf-brightness: 1.05; /* Bright phosphor */
+  --wf-image-rendering: pixelated; /* Pixel/dither feel */
+  --wf-grid-visible: 1; /* Strong grid */
+  
+  /* VU Meter: Telemetry display - phosphor glow aesthetic */
+  --vu-bg: rgba(10, 8, 12, 0.95);
+  --vu-arc-color-0: rgba(100, 150, 220, 0.5); /* Dim phosphor */
+  --vu-arc-color-50: rgba(140, 190, 255, 0.7); /* Medium phosphor */
+  --vu-arc-color-100: rgba(128, 192, 255, 0.9); /* Bright phosphor */
+  --vu-needle-color: rgba(160, 220, 255, 0.95); /* Bright needle */
+  --vu-needle-glow: rgba(128, 192, 255, 0.5); /* Strong glow */
+  --vu-label-color: rgba(140, 180, 255, 0.7);
+  --vu-value-color: rgba(160, 210, 255, 0.9);
+  --vu-tick-color-major: rgba(150, 200, 255, 0.6);
+  --vu-tick-color-minor: rgba(120, 170, 240, 0.35);
+  
+  /* Toggle/Checkbox colors - phosphor terminal */
+  --toggle-accent: rgba(128, 192, 255, 0.9);
+  --toggle-accent-checked: rgba(128, 192, 255, 0.9);
+  --toggle-bg: rgba(160, 200, 255, 0.03);
+  --toggle-bg-checked: rgba(128, 192, 255, 0.08);
+  --toggle-border: rgba(128, 192, 255, 0.25);
+  --toggle-border-checked: rgba(128, 192, 255, 0.5);
+  --toggle-text: rgba(140, 180, 255, 0.65);
+  --toggle-text-checked: rgba(160, 210, 255, 0.9);
+  
+  /* RETRO: VU Meter styling - telemetry display */
+body.ui-style-retro .ui-vu-meter {
+  /* Colors read from variables automatically */
+}
+
+/* RETRO: Toggle/Checkbox styling - phosphor terminal */
+body.ui-style-retro input[type="checkbox"].ui-toggle,
+body.ui-style-retro input[type="checkbox"] {
+  accent-color: var(--toggle-accent) !important;
+}
+
+/* RETRO: Label background when checkbox is checked */
+body.ui-style-retro label:has(input[type="checkbox"].ui-toggle:checked) {
+  background: var(--toggle-bg-checked) !important;
+  border-color: var(--toggle-border-checked) !important;
+}
+  
+  /* Apply typography */
+  font-family: var(--ui-font-family) !important;
+  letter-spacing: var(--ui-letter-spacing-base);
+  line-height: var(--ui-line-height-base);
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: auto;
+  text-rendering: optimizeSpeed;
+  text-shadow: var(--ui-text-shadow);
+}
+
+/* RETRO: Force monospace and dramatic bitmap typography on ALL elements */
+body.ui-style-retro *,
+body.ui-style-retro *::before,
+body.ui-style-retro *::after {
+  font-family: var(--ui-font-family) !important;
+  letter-spacing: var(--ui-letter-spacing-base) !important;
+  line-height: var(--ui-line-height-base) !important;
+  text-transform: var(--ui-text-transform) !important;
+  text-shadow: var(--ui-text-shadow) !important;
+  font-weight: var(--ui-font-weight-base) !important;
+}
+
+/* RETRO: Dramatic heading typography */
+body.ui-style-retro [style*="fontWeight: 700"],
+body.ui-style-retro [style*="font-weight: 700"],
+body.ui-style-retro h1,
+body.ui-style-retro h2,
+body.ui-style-retro h3,
+body.ui-style-retro h4,
+body.ui-style-retro h5,
+body.ui-style-retro h6 {
+  text-transform: var(--ui-text-transform) !important;
+  letter-spacing: var(--ui-letter-spacing-heading) !important;
+  font-size: var(--ui-font-size-heading) !important;
+  font-weight: var(--ui-font-weight-heading) !important;
+  line-height: var(--ui-line-height-heading) !important;
+}
+
+/* RETRO: Force hard corners everywhere */
+body.ui-style-retro *,
+body.ui-style-retro *::before,
+body.ui-style-retro *::after {
+  border-radius: 0 !important;
+}
+
+/* RETRO: Two-layer material system - outer panels (translucent, no blur) */
+body.ui-style-retro .uiTopLeft > div > div > div > div,
+body.ui-style-retro .uiRight > div > div > div > div,
+body.ui-style-retro .uiTopCenter > div,
+body.ui-style-retro .uiBottomCenter > div > div {
+  position: relative;
+  border: 1px solid var(--ui-border) !important;
+  border-radius: 0 !important;
+  box-shadow: var(--ui-shadow) !important;
+  background: var(--panel-bg) !important;
+  backdrop-filter: blur(var(--panel-blur)) !important;
+  -webkit-backdrop-filter: blur(var(--panel-blur)) !important;
+}
+
+/* RETRO: Inner surfaces (darker, no blur) */
+body.ui-style-retro .param-feature-item,
+body.ui-style-retro [style*="background: rgba(0,0,0"] {
+  background: var(--surface-bg) !important;
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+}
+
+/* RETRO: Remove blur from nested elements inside cards (override inline styles) */
+body.ui-style-retro .uiTopLeft > div > div > div > div [style*="backdropFilter"],
+body.ui-style-retro .uiTopLeft > div > div > div > div [style*="backdrop-filter"],
+body.ui-style-retro .uiRight > div > div > div > div [style*="backdropFilter"],
+body.ui-style-retro .uiRight > div > div > div > div [style*="backdrop-filter"],
+body.ui-style-retro .uiTopCenter > div [style*="backdropFilter"],
+body.ui-style-retro .uiTopCenter > div [style*="backdrop-filter"],
+body.ui-style-retro .uiBottomCenter > div > div [style*="backdropFilter"],
+body.ui-style-retro .uiBottomCenter > div > div [style*="backdrop-filter"] {
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+}
+
+/* RETRO: Waveform plot area (translucent, no blur) */
+body.ui-style-retro .ui-waveform {
+  background: var(--plot-bg) !important;
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+}
+
+/* RETRO: Corner markers (terminal aesthetic) */
+body.ui-style-retro .uiTopLeft > div > div > div > div::after,
+body.ui-style-retro .uiRight > div > div > div > div::after,
+body.ui-style-retro .uiTopCenter > div::after,
+body.ui-style-retro .uiBottomCenter > div > div::after {
+  content: "";
+  position: absolute;
+  width: 4px;
+  height: 4px;
+  border: 1px solid var(--ui-accent);
+  pointer-events: none;
+  opacity: 0.4;
+  z-index: 10;
+}
+
+body.ui-style-retro .uiTopLeft > div > div > div > div::after {
+  top: -2px;
+  left: -2px;
+  border-right: none;
+  border-bottom: none;
+}
+
+body.ui-style-retro .uiRight > div > div > div > div::after {
+  top: -2px;
+  left: -2px;
+  border-right: none;
+  border-bottom: none;
+}
+
+body.ui-style-retro .uiTopCenter > div::after {
+  top: -2px;
+  left: -2px;
+  border-right: none;
+  border-bottom: none;
+}
+
+body.ui-style-retro .uiBottomCenter > div > div::after {
+  top: -2px;
+  left: -2px;
+  border-right: none;
+  border-bottom: none;
+}
+
+/* RETRO: Dithering/noise grain overlay on panels */
+body.ui-style-retro .uiTopLeft > div > div > div > div::before,
+body.ui-style-retro .uiRight > div > div > div > div::before,
+body.ui-style-retro .uiTopCenter > div::before,
+body.ui-style-retro .uiBottomCenter > div > div::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  opacity: 0.06;
+  background-image: 
+    repeating-linear-gradient(0deg, transparent, transparent 2px, rgba(128, 192, 255, 0.03) 2px, rgba(128, 192, 255, 0.03) 3px),
+    repeating-linear-gradient(90deg, transparent, transparent 2px, rgba(128, 192, 255, 0.025) 2px, rgba(128, 192, 255, 0.025) 3px),
+    repeating-linear-gradient(45deg, transparent, transparent 3px, rgba(128, 192, 255, 0.02) 3px, rgba(128, 192, 255, 0.02) 4px);
+  background-size: 100% 100%, 100% 100%, 100% 100%;
+  mix-blend-mode: screen;
+  z-index: 1;
+}
+
+/* RETRO: All text gets compact bitmap terminal spacing */
+body.ui-style-retro div,
+body.ui-style-retro span,
+body.ui-style-retro p,
+body.ui-style-retro label {
+  letter-spacing: var(--ui-letter-spacing-base) !important;
+  line-height: var(--ui-line-height-base) !important;
+}
+
+/* RETRO: Input/select/button styling - terminal interface (1px borders) */
+body.ui-style-retro input[type="range"],
+body.ui-style-retro input[type="text"],
+body.ui-style-retro input[type="number"],
+body.ui-style-retro select,
+body.ui-style-retro button {
+  border: 1px solid var(--ui-border-2) !important;
+  border-radius: 0 !important;
+  background: var(--ui-panel-bg-2) !important;
+  color: var(--ui-text) !important;
+  font-family: inherit !important;
+  letter-spacing: 0.02em;
+  line-height: 1.4;
+  box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.5) !important;
+}
+
+body.ui-style-retro input[type="range"] {
+  accent-color: var(--ui-accent) !important;
+}
+
+body.ui-style-retro input[type="range"]::-webkit-slider-thumb {
+  box-shadow: 0 0 4px rgba(128, 192, 255, 0.5) !important;
+}
+
+body.ui-style-retro input[type="range"]::-moz-range-thumb {
+  box-shadow: 0 0 4px rgba(128, 192, 255, 0.5) !important;
+}
+
+body.ui-style-retro select {
+  background-color: var(--ui-panel-bg-2) !important;
+}
+
+body.ui-style-retro button {
+  border: 1px solid var(--ui-border-2) !important;
+  background: var(--ui-panel-bg-2) !important;
+  color: var(--ui-text) !important;
+  box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.5), 0 0 4px rgba(128, 192, 255, 0.1) !important;
+  text-shadow: 0 0 2px rgba(128, 192, 255, 0.3);
+}
+
+body.ui-style-retro button:hover {
+  background: var(--ui-panel-bg) !important;
+  border-color: var(--ui-accent) !important;
+  box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.5), 0 0 6px rgba(128, 192, 255, 0.2) !important;
+  text-shadow: 0 0 4px rgba(128, 192, 255, 0.5);
+}
+
+/* RETRO: Dropdown/details styling (terminal grid) */
+body.ui-style-retro details summary {
+  border: 1px solid var(--ui-border) !important;
+  border-radius: 0 !important;
+  background: var(--ui-panel-bg-2) !important;
+  color: var(--ui-text) !important;
+  font-family: inherit !important;
+  letter-spacing: 0.02em;
+  line-height: 1.4;
+  box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.5) !important;
+  text-shadow: 0 0 2px rgba(128, 192, 255, 0.3);
+}
+
+body.ui-style-retro details[open] > div {
+  border: 1px solid var(--ui-border) !important;
+  border-radius: 0 !important;
+  background: var(--ui-panel-bg) !important;
+  box-shadow: inset 0 0 0 1px rgba(128, 192, 255, 0.2), 0 0 4px rgba(128, 192, 255, 0.1) !important;
+}
+
+/* RETRO: Waveform styling - telemetry aesthetic */
+body.ui-style-retro .ui-waveform,
+body.ui-style-retro .ui-waveform canvas,
+body.ui-style-retro .ui-waveform-param,
+body.ui-style-retro .ui-waveform-param canvas {
+  image-rendering: var(--wf-image-rendering) !important;
+  filter: contrast(var(--wf-contrast)) brightness(var(--wf-brightness)) !important;
+  opacity: var(--wf-opacity) !important;
+  border: 1px solid var(--wf-border) !important;
+  background: var(--wf-bg) !important;
+  box-shadow: inset 0 0 8px rgba(128, 192, 255, 0.15), 0 0 4px rgba(128, 192, 255, 0.1) !important;
+}
+
+/* RETRO: CRT scanlines overlay (horizontal lines across UI) */
+body.ui-style-retro .uiOverlay::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  opacity: 0.12;
+  background-image: repeating-linear-gradient(
+    0deg,
+    transparent,
+    transparent 1px,
+    rgba(128, 192, 255, 0.08) 1px,
+    rgba(128, 192, 255, 0.08) 2px
+  );
+  background-size: 100% 2px;
+  mix-blend-mode: screen;
+  z-index: 9999;
+}
+
+/* RETRO: CRT dithering/noise overlay (global) */
+body.ui-style-retro .uiOverlay::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  opacity: 0.04;
+  background-image: 
+    repeating-linear-gradient(0deg, transparent, transparent 1px, rgba(128, 192, 255, 0.02) 1px, rgba(128, 192, 255, 0.02) 2px),
+    repeating-linear-gradient(90deg, transparent, transparent 1px, rgba(128, 192, 255, 0.015) 1px, rgba(128, 192, 255, 0.015) 2px);
+  background-size: 100% 100%, 100% 100%;
+  mix-blend-mode: screen;
+  z-index: 10000;
+}
+
+.appRoot {
+  position: relative;
+  width: 100vw;
+  height: 100vh;
+  overflow: hidden;
+  background: var(--ui-bg, #07070a);
+  color: var(--ui-text, white);
+}
+
+.mainCanvas {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  display: block;
+}
+
+.uiOverlay {
+  position: absolute;
+  inset: 0;
+  pointer-events: none; /* IMPORTANT */
+}
+
+.uiTopLeft {
+  position: absolute;
+  top: 16px;
+  left: 16px;
+  width: 360px;
   pointer-events: auto;
 }
 
-.glass {
-  background: rgba(10, 10, 16, 0.55);
-  border: 1px solid rgba(255, 78, 66, 0.18);
-  box-shadow:
-    0 10px 40px rgba(0, 0, 0, 0.55),
-    inset 0 0 0 1px rgba(255, 255, 255, 0.04);
-  backdrop-filter: blur(10px);
-  border-radius: 14px;
-}
-
-.topbar {
+.uiTopCenter {
   position: absolute;
-  left: 16px;
-  right: 16px;
   top: 16px;
-  padding: 14px 14px;
+  left: 50%;
+  transform: translateX(-50%);
+  pointer-events: auto;
+  z-index: 10;
   display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 16px;
+  gap: 24px;
+  align-items: flex-start;
 }
 
-.brand {
-  display: flex;
-  gap: 12px;
-  align-items: center;
-}
-.dot {
-  width: 10px;
-  height: 10px;
-  border-radius: 999px;
-  background: rgba(255, 78, 66, 0.95);
-  box-shadow: 0 0 18px rgba(255, 78, 66, 0.8);
-}
-.title {
-  font-size: 12px;
-  letter-spacing: 0.14em;
-  text-transform: uppercase;
-}
-.sub {
-  font-size: 11px;
-  opacity: 0.75;
-  margin-top: 2px;
-}
-
-.stats {
-  display: flex;
-  gap: 10px;
-}
-.stat {
-  padding: 8px 10px;
-  border-radius: 12px;
-  background: rgba(0, 0, 0, 0.25);
-  border: 1px solid rgba(255, 255, 255, 0.06);
-  min-width: 88px;
-}
-.stat .k {
-  font-size: 10px;
-  opacity: 0.7;
-  letter-spacing: 0.12em;
-}
-.stat .v {
-  font-size: 14px;
-  margin-top: 2px;
-  color: rgba(255, 210, 205, 0.95);
-}
-
-.rightCol {
+.uiBottomCenter {
   position: absolute;
-  top: 90px;
-  right: 16px;
-  width: min(360px, calc(100vw - 32px));
-  display: grid;
-  gap: 12px;
-}
-
-.panel {
-  padding: 12px;
-}
-.panelTitle {
-  font-size: 11px;
-  letter-spacing: 0.14em;
-  text-transform: uppercase;
-  opacity: 0.85;
-  margin-bottom: 10px;
-}
-
-.toggle {
-  display: flex;
-  gap: 10px;
-  align-items: center;
-  padding: 8px 10px;
-  border-radius: 12px;
-  border: 1px solid rgba(255, 255, 255, 0.06);
-  background: rgba(0, 0, 0, 0.25);
-  cursor: pointer;
-  user-select: none;
-}
-.toggle input {
-  accent-color: rgb(255, 78, 66);
-}
-.toggle span {
-  font-size: 12px;
-  opacity: 0.9;
-}
-
-.divider {
-  height: 1px;
-  background: rgba(255, 255, 255, 0.06);
-  margin: 12px 0;
-}
-
-.sliderRow {
-  display: grid;
-  grid-template-columns: 90px 1fr 52px;
-  gap: 10px;
-  align-items: center;
-}
-.sliderRow .k {
-  font-size: 11px;
-  opacity: 0.8;
-}
-.sliderRow .v {
-  font-size: 12px;
-  text-align: right;
-  color: rgba(255, 210, 205, 0.95);
-}
-.slider {
-  width: 100%;
-  accent-color: rgb(255, 78, 66);
-}
-
-.terminal {
-  position: absolute;
-  left: 16px;
   bottom: 16px;
-  width: min(520px, calc(100vw - 32px));
-  padding: 12px;
-}
-.terminalTitle {
-  font-size: 11px;
-  letter-spacing: 0.14em;
-  text-transform: uppercase;
-  opacity: 0.85;
-  margin-bottom: 8px;
-}
-.terminalBody {
-  font-size: 12px;
-  line-height: 1.55;
-  opacity: 0.9;
-}
-.blink {
-  display: inline-block;
-  margin-top: 6px;
-  color: rgba(255, 78, 66, 0.95);
-  animation: blink 1s steps(1) infinite;
-}
-@keyframes blink {
-  50% { opacity: 0; }
+  left: 50%;
+  transform: translateX(-50%);
+  width: 520px;
+  pointer-events: auto;
 }
 
-/* Visual polish layers */
-.vignette {
+.uiRight {
   position: absolute;
-  inset: -2px;
-  background: radial-gradient(ellipse at center, rgba(0,0,0,0) 40%, rgba(0,0,0,0.55) 100%);
-  pointer-events: none;
+  top: 16px;
+  right: 16px;
+  width: 360px;
+  height: calc(100% - 32px);
+  pointer-events: auto;
+  display: flex;
 }
 
-.scanlines {
-  position: absolute;
-  inset: 0;
-  background: linear-gradient(
-    to bottom,
-    rgba(255, 255, 255, 0.035) 1px,
-    rgba(0, 0, 0, 0) 1px
-  );
-  background-size: 100% 3px;
-  opacity: 0.08;
-  mix-blend-mode: overlay;
-  pointer-events: none;
+.uiRightInner {
+  flex: 1;
+  overflow-y: auto;
+  min-height: 0;
+  min-width: 0;
 }
 
-.grain {
-  position: absolute;
-  inset: 0;
-  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='140' height='140'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='.9' numOctaves='2' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='140' height='140' filter='url(%23n)' opacity='.35'/%3E%3C/svg%3E");
-  opacity: 0.06;
-  mix-blend-mode: overlay;
-  pointer-events: none;
+/* Container query support for responsive card layouts */
+@container (max-width: 300px) {
+  .card-content-compact {
+    gap: 6px !important;
+    padding: 8px !important;
+  }
+  
+  .card-label-value-stack {
+    flex-direction: column !important;
+    align-items: flex-start !important;
+  }
+  
+  .card-grid-single {
+    grid-template-columns: 1fr !important;
+  }
+}
+
+@container (max-width: 250px) {
+  .card-content-very-compact {
+    gap: 4px !important;
+    padding: 6px !important;
+    font-size: 10px !important;
+  }
+}
+
+/* Responsive parameter grid - becomes single column when narrow */
+@container (max-width: 350px) {
+  .param-feature-grid {
+    grid-template-columns: 1fr !important;
+    gap: 8px !important;
+  }
+  
+  .param-label-row {
+    grid-template-columns: 1fr !important;
+    gap: 6px !important;
+  }
+  
+  .param-feature-item {
+    padding: 8px !important;
+    gap: 6px !important;
+  }
+  
+  .param-feature-item > div {
+    font-size: 11px !important;
+  }
+}
+
+@container (max-width: 300px) {
+  .param-feature-item {
+    padding: 6px !important;
+    gap: 4px !important;
+  }
+  
+  .param-feature-item > div {
+    font-size: 10px !important;
+  }
+  
+  .param-route-button {
+    padding: 6px 8px !important;
+    font-size: 10px !important;
+  }
+}
+
+/* Responsive user controls - stack when narrow */
+@container (max-width: 320px) {
+  .user-controls-compact {
+    gap: 8px !important;
+  }
+  
+  .slider-label-stack {
+    flex-direction: column !important;
+    gap: 4px !important;
+  }
+  
+  .slider-label-stack > div:first-child {
+    font-size: 11px !important;
+  }
+}
+
+/* Responsive avatar section - stack when narrow */
+@container (max-width: 220px) {
+  .avatar-section-compact {
+    gap: 6px !important;
+  }
+}
+
+/* Responsive audio card - stack controls when narrow */
+@container (max-width: 600px) {
+  .audio-controls-row {
+    flex-direction: column !important;
+    gap: 8px !important;
+  }
+  
+  .audio-controls-row > div:last-child {
+    display: grid !important;
+    grid-template-columns: 1fr !important;
+    gap: 8px !important;
+  }
+  
+  .audio-source-grid {
+    grid-template-columns: 1fr !important;
+  }
+}
+
+@container (max-width: 450px) {
+  .audio-gain-controls {
+    min-width: 100% !important;
+  }
+  
+  .audio-gain-row {
+    grid-template-columns: 1fr !important;
+  }
 }

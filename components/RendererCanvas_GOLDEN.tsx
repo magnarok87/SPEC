@@ -1,0 +1,2241 @@
+"use client";
+
+import { useEffect, useRef, useState } from "react";
+import * as THREE from "three";
+import { GLTFLoader } from "three/addons/loaders/GLTFLoader.js";
+import type { GLTF } from "three/addons/loaders/GLTFLoader.js";
+import { OrbitControls } from "three/addons/controls/OrbitControls.js";
+import { createWiggleController, type WiggleController } from "@/lib/Wiggle";
+
+// STEP 1: Debug - Track THREE instance identity
+if (typeof window !== "undefined") {
+  // Store the first THREE instance we encounter
+  const globalKey = "__THREE_INSTANCE__";
+  const stored = (globalThis as any)[globalKey];
+  
+  if (!stored) {
+    (globalThis as any)[globalKey] = THREE;
+    console.log("[RendererCanvas] ✅ First THREE instance registered:", {
+      revision: THREE.REVISION,
+      instanceId: THREE,
+      modulePath: "components/RendererCanvas.tsx -> three",
+    });
+  } else {
+    const isSameInstance = THREE === stored;
+    console.warn("[RendererCanvas] ⚠️ Multiple THREE instances detected!", {
+      revision: THREE.REVISION,
+      storedRevision: stored.REVISION,
+      isSameInstance,
+      currentInstanceId: THREE,
+      storedInstanceId: stored,
+      modulePath: "components/RendererCanvas.tsx -> three",
+    });
+    
+    if (!isSameInstance) {
+      console.error("[RendererCanvas] ❌ CRITICAL: Different THREE instances! This will break Wiggle and other bone-based libraries.");
+    }
+  }
+}
+import type { AudioFeatures } from "./AudioController";
+import { getAvatarById, getDefaultAvatar, AVATAR_REGISTRY } from "../lib/avatars/avatarRegistry";
+import { 
+  LIGHT_POSITIONS, 
+  getTopLightPosition
+} from "../lib/lighting/lightingDirector";
+import { CameraPublisher, CameraSubscriber, getCameraState, applyCameraState, type CameraState } from "../lib/cameraSync";
+import { RenderStatePublisher, RenderStateSubscriber } from "../lib/renderStateSync";
+import type { LightConfigs, AudioParameter } from "../lib/lightStorage";
+import type { OutfitOption } from "../lib/avatars/outfitTypes";
+
+// Inertial wiggle system (no external library needed)
+
+type FeatureKey = keyof AudioFeatures;
+
+const FEATURE_KEYS: FeatureKey[] = [
+  "rms",
+  "low",
+  "mid",
+  "high",
+  "centroid",
+  "spread",
+  "flux",
+  "onset",
+  "onsetLow",
+  "onsetHigh",
+  "zcr",
+  "envelope",
+];
+
+
+const REST_KEY = "__REST__";
+
+type RendererCanvasProps = {
+  modelUrl?: string; // DEPRECATED: Use selectedAvatarId instead
+  selectedAvatarId?: string; // Avatar ID selected by user (triggers transition with 2s delay)
+  onAvatarSwapComplete?: (avatarId: string) => void; // Called after swap phase when new model is loaded
+  onAvatarLoadError?: (avatarId: string, error: Error | unknown) => void; // Called when model loading fails (404/error)
+  enableOrbitControls?: boolean;
+  isCanvasOnly?: boolean; // If true, this is the canvas-only window (camera synced from editor)
+  logMorphTargets?: boolean;
+
+  features?: AudioFeatures;
+
+  targetHeight?: number;
+  positionOffset?: [number, number, number];
+
+  enableAnimation?: boolean;
+  enableAutoRotate?: boolean;
+
+  morphIntensity?: Record<string, number>;
+
+  featureToMorph?: Partial<Record<FeatureKey, string[]>>;
+  featureGain?: Partial<Record<FeatureKey, number>>;
+
+  disableDefaultRoutingWhenEmpty?: boolean;
+
+  selectedAnimation?: string;
+  animationSpeed?: number; // Animation playback speed (0.5-1.5, default 1.0)
+  onAnimations?: (names: string[]) => void;
+  onMorphKeys?: (keys: string[]) => void;
+
+  restFreezeToken?: number;
+
+  // Per-light configuration (replaces lightingIntensity01/lightingDarkness01)
+  lightConfigs?: LightConfigs;
+  audioFeatures?: AudioFeatures; // Audio features for modulation (legacy, kept for compatibility)
+  computedParameters?: Record<string, number>; // Computed UI parameters (Energy, LOW, MID, etc.) for lighting modulation
+  lightingIntensity?: number; // INTENSITY value (0..1) from computeAutoLighting, same as VU meter
+  lightingMood?: number; // MOOD value (0..1) from computeAutoLighting, same as VU meter
+
+  // Outfit toggles (editor UI)
+  outfitVisibility?: Record<string, boolean>;
+  onOutfitOptions?: (avatarId: string, options: OutfitOption[], emptyReason?: string) => void;
+
+  // Wiggle strength (0-100%, replaces enableJiggle toggle)
+  wigglePct?: number; // Default: 50 (median)
+};
+
+function clamp01(x: number) {
+  return Math.max(0, Math.min(1, x));
+}
+function lerp(a: number, b: number, t: number) {
+  return a + (b - a) * t;
+}
+
+type BoneSnapshot = { pos: THREE.Vector3; quat: THREE.Quaternion; scale: THREE.Vector3 };
+
+// -----------------------------------------------------------------------------
+// Outfit discovery (scene scan)
+// -----------------------------------------------------------------------------
+
+const OUTFIT_GROUP_KEYWORDS = [
+  "outfit",
+  "clothes",
+  "cloth",
+  "clothing",
+  "hair",
+  "accessories",
+  "accessory",
+  "wardrobe",
+] as const;
+
+const OUTFIT_ITEM_KEYWORDS = [
+  "outfit",
+  "cloth",
+  "clothes",
+  "clothing",
+  "shirt",
+  "pants",
+  "jacket",
+  "dress",
+  "skirt",
+  "shoe",
+  "shoes",
+  "hat",
+  "cap",
+  "hood",
+  "hair",
+  "accessory",
+  "glasses",
+  "bag",
+] as const;
+
+const OUTFIT_EXCLUDE_KEYWORDS = [
+  // rigging / skeleton
+  "armature",
+  "skeleton",
+  "rig",
+  "bone",
+  "mixamorig",
+  "hips",
+  "pelvis",
+  "spine",
+  "neck",
+  "head",
+  "ik",
+  "ctrl",
+  "control",
+  // non-render
+  "camera",
+  "light",
+  "helper",
+] as const;
+
+const outfitGroupRe = new RegExp(OUTFIT_GROUP_KEYWORDS.join("|"), "i");
+const outfitItemRe = new RegExp(OUTFIT_ITEM_KEYWORDS.join("|"), "i");
+const outfitExcludeRe = new RegExp(OUTFIT_EXCLUDE_KEYWORDS.join("|"), "i");
+
+const GENERIC_NAME_RE =
+  /^(mesh|skinnedmesh|object|group|model|node|scene|root|armature|rig|body|character|avatar|untitled|default|cube|sphere)$/i;
+
+const DEBUG_OUTFIT_DISCOVERY = process.env.NEXT_PUBLIC_DEBUG_OUTFITS === "1";
+
+type OutfitSceneSummary = {
+  meshCount: number;
+  skinnedMeshCount: number;
+  groupCount: number;
+  boneCount: number;
+  visibleMeshCount: number;
+  visibleSkinnedMeshCount: number;
+  nameSamples: string[];
+  dotNameCount: number;
+  dotNameSamples: string[];
+  tree: string;
+};
+
+let lastGirl3OutfitDebug: { summary: OutfitSceneSummary; options: OutfitOption[] } | null = null;
+
+function cleanDisplayName(raw: string) {
+  const s = String(raw || "")
+    .replace(/[_\-\.]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  return s || "Unnamed";
+}
+
+function stableSegmentName(obj: THREE.Object3D) {
+  const nm = (obj.name || "").trim();
+  if (nm) return nm;
+  const parent = obj.parent;
+  const idx = parent ? parent.children.indexOf(obj) : 0;
+  return `${obj.type}_${Math.max(0, idx)}`;
+}
+
+function stablePathId(root: THREE.Object3D, obj: THREE.Object3D) {
+  const parts: string[] = [];
+  let cur: THREE.Object3D | null = obj;
+  while (cur && cur !== root) {
+    parts.push(stableSegmentName(cur));
+    cur = cur.parent;
+  }
+  return parts.reverse().join("/");
+}
+
+function getMaterialNames(obj: THREE.Object3D): string[] {
+  const anyObj = obj as any;
+  if (!anyObj.isMesh && !anyObj.isSkinnedMesh) return [];
+  const mesh = obj as THREE.Mesh;
+  const matAny = (mesh as any).material;
+  const mats = Array.isArray(matAny) ? matAny : matAny ? [matAny] : [];
+  const names = mats.map((m: any) => String(m?.name || "")).filter((s: string) => s.trim().length > 0);
+  return Array.from(new Set(names));
+}
+
+function findFirstMaterialName(root: THREE.Object3D): string | null {
+  let found: string | null = null;
+  root.traverse((o) => {
+    if (found) return;
+    const names = getMaterialNames(o);
+    if (names.length) found = names[0];
+  });
+  return found;
+}
+
+function isExcludedByName(name: string) {
+  const n = String(name || "").trim().toLowerCase();
+  return !!n && outfitExcludeRe.test(n);
+}
+
+function isRenderableMesh(obj: THREE.Object3D) {
+  const anyObj = obj as any;
+  return !!anyObj.isMesh || !!anyObj.isSkinnedMesh;
+}
+
+function hasRenderableDescendant(root: THREE.Object3D) {
+  let ok = false;
+  root.traverse((o) => {
+    if (ok) return;
+    if ((o as any).isMesh || (o as any).isSkinnedMesh) ok = true;
+  });
+  return ok;
+}
+
+function summarizeAvatarScene(root: THREE.Object3D): OutfitSceneSummary {
+  let meshCount = 0;
+  let skinnedMeshCount = 0;
+  let groupCount = 0;
+  let boneCount = 0;
+  let visibleMeshCount = 0;
+  let visibleSkinnedMeshCount = 0;
+
+  const names: string[] = [];
+  const dotNames: string[] = [];
+  const lines: string[] = [];
+  const MAX_NAMES = 30;
+  const MAX_LINES = 220;
+  const MAX_DEPTH = 5;
+
+  const walk = (obj: THREE.Object3D, depth: number) => {
+    if (lines.length >= MAX_LINES) return;
+
+    const anyObj = obj as any;
+    const type = obj.type || obj.constructor?.name || "Object3D";
+    const nm = (obj.name || "").trim();
+    const udName = String((obj as any)?.userData?.name || "").trim();
+    const rawName = nm || udName;
+    if (nm && names.length < MAX_NAMES && !names.includes(nm)) names.push(nm);
+    if (rawName.startsWith(".") && dotNames.length < MAX_NAMES && !dotNames.includes(rawName)) dotNames.push(rawName);
+
+    if (anyObj.isBone) boneCount++;
+    if (anyObj.isSkinnedMesh) {
+      skinnedMeshCount++;
+      if (obj.visible) visibleSkinnedMeshCount++;
+    } else if (anyObj.isMesh) {
+      meshCount++;
+      if (obj.visible) visibleMeshCount++;
+    }
+    if (type === "Group" || anyObj.isGroup) groupCount++;
+
+    const indent = "  ".repeat(Math.max(0, Math.min(depth, MAX_DEPTH)));
+    let extra = "";
+    if (anyObj.isMesh || anyObj.isSkinnedMesh) {
+      const mesh = obj as THREE.Mesh;
+      const geomName = String((mesh.geometry as any)?.name || "");
+      const mats = getMaterialNames(obj);
+      extra = ` | geom=${geomName || "(unnamed)"} | mat=${mats.length ? mats.join(", ") : "(unnamed)"}`;
+    }
+
+    lines.push(`${indent}- ${nm || "(no-name)"} | ${type} | visible=${obj.visible}${extra}`);
+
+    if (depth >= MAX_DEPTH) return;
+    for (const child of obj.children) walk(child, depth + 1);
+  };
+
+  walk(root, 0);
+
+  return {
+    meshCount,
+    skinnedMeshCount,
+    groupCount,
+    boneCount,
+    visibleMeshCount,
+    visibleSkinnedMeshCount,
+    nameSamples: names,
+    dotNameCount: dotNames.length,
+    dotNameSamples: dotNames,
+    tree: lines.join("\n"),
+  };
+}
+
+function makeDisplayName(obj: THREE.Object3D, root: THREE.Object3D) {
+  const nm = String(obj.name || "").trim();
+  const looksGeneric = !nm || GENERIC_NAME_RE.test(nm);
+  if (!looksGeneric) return cleanDisplayName(nm);
+
+  const mat = isRenderableMesh(obj) ? getMaterialNames(obj)[0] : findFirstMaterialName(obj);
+  if (mat && !GENERIC_NAME_RE.test(mat)) return cleanDisplayName(mat);
+
+  const baseId = stablePathId(root, obj);
+  return cleanDisplayName(baseId.split("/").slice(-1)[0] || "Outfit");
+}
+
+function collapseTopMost(root: THREE.Object3D, objs: THREE.Object3D[]) {
+  const set = new Set(objs);
+  const out: THREE.Object3D[] = [];
+  for (const obj of objs) {
+    let p = obj.parent;
+    let hasAncestor = false;
+    while (p) {
+      if (set.has(p)) {
+        hasAncestor = true;
+        break;
+      }
+      if (p === root) break;
+      p = p.parent;
+    }
+    if (!hasAncestor) out.push(obj);
+  }
+  return out;
+}
+
+function extractOutfitOptions(root: THREE.Object3D): {
+  options: OutfitOption[];
+  idToObject: Map<string, THREE.Object3D>;
+  emptyReason: string;
+  debugSummary: OutfitSceneSummary;
+} {
+  // Always compute a compact summary (used for debug when empty)
+  const debugSummary = summarizeAvatarScene(root);
+
+  // STRICT RULE: ONLY include nodes whose name starts with "OUTFIT-"
+  // Everything else is ignored (even if it's a mesh/skinnedmesh).
+  const dotCandidates: THREE.Object3D[] = [];
+
+  root.traverse((obj) => {
+    if (obj === root) return;
+    const anyObj = obj as any;
+    if (anyObj.isBone) return;
+    if (obj instanceof THREE.Light) return;
+    if (obj instanceof THREE.Camera) return;
+
+    const rawName = String(obj.name || (obj as any)?.userData?.name || "").trim();
+    if (!rawName.startsWith("OUTFIT-")) return;
+
+    // For groups, only include if they actually contain renderable geometry
+    if (!isRenderableMesh(obj) && !hasRenderableDescendant(obj)) return;
+
+    dotCandidates.push(obj);
+  });
+
+  const candidates = collapseTopMost(root, dotCandidates);
+
+  const idToObject = new Map<string, THREE.Object3D>();
+  const options: OutfitOption[] = [];
+
+  for (const obj of candidates) {
+    const baseId = stablePathId(root, obj);
+    let id = baseId;
+    let suffix = 2;
+    while (idToObject.has(id)) id = `${baseId}#${suffix++}`;
+
+    const rawName = String(obj.name || (obj as any)?.userData?.name || "").trim();
+    const displayName = rawName
+      .slice("OUTFIT-".length)
+      .replace(/[_-]+/g, " ")
+      .trim();
+    idToObject.set(id, obj);
+    options.push({ id, displayName, defaultEnabled: obj.visible !== false });
+  }
+
+  options.sort((a, b) => a.displayName.localeCompare(b.displayName));
+
+  let emptyReason = "";
+  if (options.length === 0) emptyReason = "No outfit items defined for this avatar.";
+
+  return { options, idToObject, emptyReason, debugSummary };
+}
+
+// -----------------------------------------------------------------------------
+// Material tuning (skin-like materials only)
+// -----------------------------------------------------------------------------
+
+const SKIN_NAME_KEYWORDS = [
+  "skin",
+  "body",
+  "face",
+  "head",
+  "neck",
+  "ear",
+  "torso",
+  "arm",
+  "leg",
+  "hand",
+  "foot",
+  "lips",
+] as const;
+
+const skinNameRe = new RegExp(SKIN_NAME_KEYWORDS.join("|"), "i");
+
+// Chosen constants (minimal matte/natural shift)
+const SKIN_ENV_MAP_INTENSITY = 0.5; // ~0.3–0.7 (start 0.5)
+const SKIN_ROUGHNESS_ADD = 0.1; // +0.05..+0.15
+const SKIN_METALNESS = 0.0;
+const SKIN_SPECULAR_INTENSITY_MAX = 0.35; // if present (MeshPhysicalMaterial)
+
+function clamp01f(x: number) {
+  return Math.max(0, Math.min(1, x));
+}
+
+function isSkinLikeMaterial(meshName: string, materialName: string) {
+  return skinNameRe.test(meshName || "") || skinNameRe.test(materialName || "");
+}
+
+function snapshotBones(root: THREE.Object3D) {
+  const map = new Map<THREE.Bone, BoneSnapshot>();
+  root.traverse((o) => {
+    if ((o as any).isBone) {
+      const b = o as THREE.Bone;
+      map.set(b, { pos: b.position.clone(), quat: b.quaternion.clone(), scale: b.scale.clone() });
+    }
+  });
+  return map;
+}
+function applySnapshot(map: Map<THREE.Bone, BoneSnapshot>) {
+  map.forEach((s, b) => {
+    b.position.copy(s.pos);
+    b.quaternion.copy(s.quat);
+    b.scale.copy(s.scale);
+  });
+}
+
+export default function RendererCanvas({
+  modelUrl = "/models/girl.glb",
+  selectedAvatarId,
+  onAvatarSwapComplete,
+  onAvatarLoadError,
+  enableOrbitControls = true,
+  isCanvasOnly = false,
+  logMorphTargets = true,
+  features,
+  targetHeight = 1.6,
+  positionOffset = [0, 0, 0],
+  enableAnimation = true,
+  enableAutoRotate = false,
+  morphIntensity,
+  featureToMorph,
+  featureGain,
+  disableDefaultRoutingWhenEmpty = false,
+
+  selectedAnimation = REST_KEY,
+  animationSpeed = 1.0,
+  onAnimations,
+  onMorphKeys,
+  restFreezeToken = 0,
+
+  lightConfigs = {},
+  audioFeatures,
+  computedParameters = {},
+  lightingIntensity = 0,
+  lightingMood = 0,
+  outfitVisibility,
+  onOutfitOptions,
+  wigglePct = 50, // Default: 50% (median)
+}: RendererCanvasProps) {
+  // CRITICAL: Use modelUrl prop directly (from activeAvatar.modelUrl)
+  // This is the model that's currently rendered. When it changes, we start a transition.
+  // selectedAvatarId is used to determine the target model for transitions.
+  const targetModelUrl = modelUrl; // Always use the prop - it represents the active/rendered model
+  // ✅ wrapper + inner mount fixes “0x0 size” edge cases
+  const mountRef = useRef<HTMLDivElement | null>(null);
+
+  // ✅ visible debug overlay
+  // Use modelUrl for initial state to avoid hydration mismatch (server/client localStorage difference)
+  // After mount, we'll update it to targetModelUrl in useEffect
+  const [dbg, setDbg] = useState({
+    phase: "INIT" as "INIT" | "EFFECT" | "LOADING" | "LOADED" | "ERROR",
+    url: modelUrl, // Use modelUrl prop directly for initial state to match server render
+    w: 0,
+    h: 0,
+    err: "",
+    last: "",
+  });
+  
+  // Wiggle strength from prop (0..100)
+  // Internal state is managed by PlayPage, passed via prop
+  
+  
+  // Update dbg.url after mount to reflect targetModelUrl (to avoid hydration mismatch)
+  useEffect(() => {
+    setDbg((prev) => {
+      if (prev.url !== targetModelUrl) {
+        return { ...prev, url: targetModelUrl };
+      }
+      return prev;
+    });
+  }, [targetModelUrl]);
+
+  // ✅ keep callbacks stable inside renderer loop
+  const onAnimationsRef = useRef<((names: string[]) => void) | undefined>(onAnimations);
+  onAnimationsRef.current = onAnimations;
+
+  const onMorphKeysRef = useRef<((keys: string[]) => void) | undefined>(onMorphKeys);
+  onMorphKeysRef.current = onMorphKeys;
+
+  const onAvatarSwapCompleteRef = useRef<((avatarId: string) => void) | undefined>(onAvatarSwapComplete);
+  onAvatarSwapCompleteRef.current = onAvatarSwapComplete;
+
+  const onAvatarLoadErrorRef = useRef<((avatarId: string, error: Error | unknown) => void) | undefined>(onAvatarLoadError);
+  onAvatarLoadErrorRef.current = onAvatarLoadError;
+
+  const onOutfitOptionsRef = useRef<RendererCanvasProps["onOutfitOptions"]>(onOutfitOptions);
+  onOutfitOptionsRef.current = onOutfitOptions;
+
+  const outfitVisibilityRef = useRef<Record<string, boolean>>({});
+  outfitVisibilityRef.current = outfitVisibility ?? {};
+
+  const outfitNodeMapRef = useRef<Map<string, THREE.Object3D>>(new Map());
+
+const featRef = useRef<AudioFeatures>({
+  rms: 0,
+  low: 0,
+  mid: 0,
+  high: 0,
+  centroid: 0,
+  spread: 0,
+  flux: 0,
+  onset: 0,
+  onsetLow: 0,
+  onsetHigh: 0,
+  zcr: 0,
+  envelope: 0,
+});
+
+  // CRITICAL: Update featRef continuously (not just on prop change)
+  // This ensures audio features are available in both REST and animations
+  useEffect(() => {
+    if (features) {
+      featRef.current = features;
+    }
+  }, [features]);
+
+  const posOffsetRef = useRef<[number, number, number]>([0, 0, 0]);
+  posOffsetRef.current = positionOffset;
+
+  const animOnRef = useRef(enableAnimation);
+  animOnRef.current = enableAnimation;
+
+  const autoRotRef = useRef(enableAutoRotate);
+  autoRotRef.current = enableAutoRotate;
+
+  const userMorphsRef = useRef<Record<string, number>>({});
+  userMorphsRef.current = morphIntensity ?? {};
+
+  const featureToMorphRef = useRef<RendererCanvasProps["featureToMorph"]>({});
+  featureToMorphRef.current = featureToMorph ?? {};
+
+  const featureGainRef = useRef<RendererCanvasProps["featureGain"]>({});
+  featureGainRef.current = featureGain ?? {};
+
+  // Per-light configuration refs (for smooth updates)
+  const lightConfigsRef = useRef<LightConfigs>(lightConfigs);
+  lightConfigsRef.current = lightConfigs;
+  
+  const audioFeaturesRef = useRef<AudioFeatures | undefined>(audioFeatures);
+  audioFeaturesRef.current = audioFeatures;
+  
+  // Store computed parameters for lighting modulation
+  const computedParametersRef = useRef<Record<string, number>>(computedParameters);
+  computedParametersRef.current = computedParameters;
+  
+  // Store INTENSITY and MOOD values (same as VU meters)
+  const lightingIntensityRef = useRef<number>(lightingIntensity);
+  lightingIntensityRef.current = lightingIntensity;
+  const lightingMoodRef = useRef<number>(lightingMood);
+  lightingMoodRef.current = lightingMood;
+  
+  // Smoothed per-light intensities (for lerp updates)
+  const smoothedLightIntensitiesRef = useRef<Record<string, number>>({});
+
+  const disableDefaultRef = useRef(disableDefaultRoutingWhenEmpty);
+  disableDefaultRef.current = disableDefaultRoutingWhenEmpty;
+
+  const selectedAnimRef = useRef<string>(selectedAnimation);
+  selectedAnimRef.current = selectedAnimation;
+
+  const animationSpeedRef = useRef<number>(animationSpeed);
+  animationSpeedRef.current = animationSpeed;
+
+  const restFreezeRef = useRef<number>(restFreezeToken);
+  restFreezeRef.current = restFreezeToken;
+
+  // Wiggle strength control (0-100%)
+  const wigglePctRef = useRef<number>(wigglePct);
+  const wiggleControllerRef = useRef<WiggleController | null>(null);
+
+  // Track wigglePct changes and update controller
+  useEffect(() => {
+    wigglePctRef.current = wigglePct;
+    if (wiggleControllerRef.current) {
+      wiggleControllerRef.current.setParams({ wigglePct });
+    }
+  }, [wigglePct]);
+
+  const lastModeRef = useRef<string>("");
+  const restAppliedRef = useRef(false);
+
+  // Track current model URL (what's actually rendered)
+  const currentModelUrlRef = useRef<string | undefined>(undefined);
+  const currentAnimationRef = useRef<string | undefined>(selectedAnimation);
+  
+  // Store gltfRoot ref for bone lookup
+  const gltfRootForBoneLookupRef = useRef<THREE.Object3D | null>(null);
+
+  // NOTE: applyTargetsRef removed - now using applyBoneLRef and applyBoneRRef directly
+  
+
+  useEffect(() => {
+    console.log("[RendererCanvas] useEffect start", { modelUrl, selectedAvatarId });
+
+    // Initialize on first mount
+    const isFirstMount = currentModelUrlRef.current === undefined;
+    if (isFirstMount) {
+      currentAnimationRef.current = selectedAnimation;
+    }
+    
+    // Load model immediately when modelUrl changes (instant swap, no transitions)
+    if (currentModelUrlRef.current !== modelUrl) {
+      console.log("[RendererCanvas] Avatar change detected - loading new model immediately");
+      console.log("[RendererCanvas]   OLD model:", currentModelUrlRef.current);
+      console.log("[RendererCanvas]   NEW model:", modelUrl);
+      
+      // Update ref immediately to prevent duplicate loads
+      currentModelUrlRef.current = modelUrl;
+    }
+    
+    // Detect animation change request (instant update, no transitions)
+    if (!isFirstMount && currentAnimationRef.current !== undefined && currentAnimationRef.current !== selectedAnimation) {
+      currentAnimationRef.current = selectedAnimation;
+    }
+
+    // Use current model URL for debug display
+    const dbgUrl = currentModelUrlRef.current || modelUrl;
+    
+    setDbg((d) => ({ ...d, phase: "EFFECT", url: dbgUrl, err: "", last: "effect start" }));
+
+    const mount = mountRef.current;
+    if (!mount) {
+      console.log("[RendererCanvas] mountRef is null");
+      setDbg((d) => ({ ...d, phase: "ERROR", err: "mountRef is null", last: "mount null" }));
+      return;
+    }
+
+    // measure
+    const w0 = mount.clientWidth;
+    const h0 = mount.clientHeight;
+    console.log("[RendererCanvas] mount size", w0, h0);
+    setDbg((d) => ({ ...d, w: w0, h: h0, last: `mount size ${w0}x${h0}` }));
+
+    const scene = new THREE.Scene();
+    scene.background = new THREE.Color(0x07070a);
+
+    const camera = new THREE.PerspectiveCamera(35, w0 / Math.max(1, h0), 0.1, 200);
+    camera.position.set(0, 1.4, 2.8);
+
+    const renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: "high-performance" });
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+    renderer.setSize(w0, h0);
+    renderer.outputColorSpace = THREE.SRGBColorSpace;
+    renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    renderer.toneMappingExposure = 1.0;
+
+    mount.appendChild(renderer.domElement);
+    
+
+    // one more resize after layout settles
+    requestAnimationFrame(() => {
+      const w = mount.clientWidth;
+      const h = mount.clientHeight;
+      renderer.setSize(w, h);
+      renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+      camera.aspect = w / Math.max(1, h);
+      camera.updateProjectionMatrix();
+      console.log("[RendererCanvas] post-raf resize", w, h);
+      setDbg((d) => ({ ...d, w, h, last: `post-raf resize ${w}x${h}` }));
+    });
+
+    // 4-light rig: key, fill, rim, top (no shadows)
+    // All positions from lightingDirector.ts
+    // Initialize all lights at 0 intensity (will be controlled by per-light configs)
+    const key = new THREE.DirectionalLight(0xffffff, 0);
+    key.name = "KeyLight";
+    key.position.set(LIGHT_POSITIONS.key.x, LIGHT_POSITIONS.key.y, LIGHT_POSITIONS.key.z);
+    key.castShadow = false; // No shadows
+    scene.add(key);
+
+    const fill = new THREE.DirectionalLight(0xffffff, 0);
+    fill.name = "Fill";
+    fill.position.set(LIGHT_POSITIONS.fill.x, LIGHT_POSITIONS.fill.y, LIGHT_POSITIONS.fill.z);
+    fill.castShadow = false; // No shadows
+    scene.add(fill);
+
+    const rim = new THREE.DirectionalLight(0xffffff, 0);
+    rim.name = "Rim";
+    rim.position.set(LIGHT_POSITIONS.rim.x, LIGHT_POSITIONS.rim.y, LIGHT_POSITIONS.rim.z);
+    rim.castShadow = false; // No shadows
+    scene.add(rim);
+
+    const top = new THREE.DirectionalLight(0xffffff, 0);
+    top.name = "Top";
+    top.position.set(LIGHT_POSITIONS.top.x, LIGHT_POSITIONS.top.y, LIGHT_POSITIONS.top.z);
+    top.castShadow = false; // No shadows
+    scene.add(top);
+
+    const ambient = new THREE.AmbientLight(0xffffff, 0);
+    ambient.name = "Ambient";
+    scene.add(ambient);
+    
+    // Light registry: map light IDs to Three.js light objects
+    const lights = new Map<string, THREE.Light>([
+      ["KeyLight", key],
+      ["Fill", fill],
+      ["Rim", rim],
+      ["Top", top],
+      ["Ambient", ambient],
+    ]);
+    
+    // Light update smoothing (exponential lerp rate per frame at 60fps)
+    const LIGHT_SMOOTH_RATE = 0.15; // 0..1, higher = faster
+    
+    // DEBUG: Enable lighting debug (set to true to enable debug output)
+    // Can also enable via URL parameter: ?lightingDebug=true
+    const LIGHTING_DEBUG_ENABLED = 
+      typeof window !== "undefined" && 
+      new URLSearchParams(window.location.search).get("lightingDebug") === "true";
+    
+    // Initialize smoothed per-light intensities to 0 (dark by default)
+    for (const [lightId] of lights) {
+      if (!smoothedLightIntensitiesRef.current[lightId]) {
+        smoothedLightIntensitiesRef.current[lightId] = 0;
+      }
+    }
+    
+    // Ensure all lights start at 0 intensity (dark)
+    for (const [, light] of lights) {
+      if (light instanceof THREE.DirectionalLight || light instanceof THREE.AmbientLight) {
+        light.intensity = 0;
+        light.color.setRGB(1, 1, 1); // White color, but intensity 0
+      }
+    }
+    
+    // DEBUG: Function to log all lighting information
+    const logLightingDebug = () => {
+      if (!LIGHTING_DEBUG_ENABLED) return;
+      
+      console.group("🔍 LIGHTING DEBUG REPORT");
+      
+      // Count all lights in scene by type
+      const lightCounts: Record<string, number> = {};
+      const lightDetails: Array<{
+        name: string;
+        type: string;
+        intensity: number;
+        color: string;
+        visible: boolean;
+        uuid: string;
+      }> = [];
+      
+      scene.traverse((obj) => {
+        if (obj instanceof THREE.Light) {
+          const type = obj.constructor.name;
+          lightCounts[type] = (lightCounts[type] || 0) + 1;
+          
+          const color = obj.color;
+          lightDetails.push({
+            name: obj.name || "(unnamed)",
+            type,
+            intensity: obj.intensity,
+            color: `rgb(${Math.round(color.r * 255)}, ${Math.round(color.g * 255)}, ${Math.round(color.b * 255)})`,
+            visible: obj.visible,
+            uuid: obj.uuid.substring(0, 8) + "...",
+          });
+        }
+      });
+      
+      console.log("📊 Light Counts by Type:", lightCounts);
+      console.table(lightDetails);
+      
+      // Renderer settings
+      console.log("🎨 Renderer Settings:", {
+        toneMapping: renderer.toneMapping,
+        toneMappingExposure: renderer.toneMappingExposure,
+        physicallyCorrectLights: (renderer as any).physicallyCorrectLights || false,
+      });
+      
+      // Scene environment
+      console.log("🌍 Scene Environment:", {
+        hasEnvironment: scene.environment !== null,
+        environmentType: scene.environment ? scene.environment.constructor.name : "null",
+        hasBackground: scene.background !== null,
+        backgroundType: scene.background ? scene.background.constructor.name : "null",
+      });
+      
+      // Material emissive check
+      let emissiveCount = 0;
+      let emissiveDetails: Array<{ mesh: string; emissive: string; emissiveIntensity: number }> = [];
+      scene.traverse((obj) => {
+        if (obj instanceof THREE.Mesh && obj.material) {
+          const materials = Array.isArray(obj.material) ? obj.material : [obj.material];
+          for (const mat of materials) {
+            if (mat instanceof THREE.MeshStandardMaterial || mat instanceof THREE.MeshPhysicalMaterial) {
+              const e = mat.emissive;
+              const ei = (mat as any).emissiveIntensity || 1.0;
+              if (e.r > 0 || e.g > 0 || e.b > 0 || ei > 0) {
+                emissiveCount++;
+                emissiveDetails.push({
+                  mesh: obj.name || obj.uuid.substring(0, 8),
+                  emissive: `rgb(${Math.round(e.r * 255)}, ${Math.round(e.g * 255)}, ${Math.round(e.b * 255)})`,
+                  emissiveIntensity: ei,
+                });
+              }
+            }
+            if (mat instanceof THREE.MeshBasicMaterial) {
+              console.warn("⚠️ Found MeshBasicMaterial (unlit):", obj.name || obj.uuid.substring(0, 8));
+            }
+          }
+        }
+      });
+      
+      console.log("💡 Material Emissive:", {
+        count: emissiveCount,
+        details: emissiveDetails.length > 0 ? emissiveDetails : "none",
+      });
+      
+      // Total fixture intensity
+      let totalFixtureIntensity = 0;
+      for (const [lightId, light] of lights) {
+        totalFixtureIntensity += light.intensity;
+      }
+      console.log("⚡ Total Fixture Intensity:", totalFixtureIntensity);
+      
+      console.groupEnd();
+    };
+    
+    // Helper: Map audio parameter to computed parameter value (0..1)
+    // Uses computed UI parameters (same values shown in UI) for accurate modulation
+    // INTENSITY and MOOD use the same values as VU meters (from computeAutoLighting)
+    const getAudioModValue = (param: AudioParameter, computedParams: Record<string, number>): number => {
+      if (param === "Manual") return 1.0;
+      
+      // INTENSITY and MOOD use the same values as VU meters (from computeAutoLighting)
+      if (param === "INTENSITY") {
+        return clamp01(lightingIntensityRef.current);
+      }
+      if (param === "MOOD") {
+        return clamp01(lightingMoodRef.current);
+      }
+      
+      // Map UI parameter name to computed parameter value
+      const value = computedParams[param];
+      if (value !== undefined) {
+        return clamp01(value);
+      }
+      
+      // Fallback: return 1.0 if parameter not found
+      return 1.0;
+    };
+
+    // Ground/floor removed - model floats in space
+
+    // Create controls (needed for camera sync even in canvas-only mode)
+    // In canvas-only mode, disable user interaction (camera is synced from editor)
+    const controls = enableOrbitControls || isCanvasOnly ? new OrbitControls(camera, renderer.domElement) : null;
+    if (controls) {
+      if (isCanvasOnly) {
+        // Canvas-only: disable user interaction, camera is synced from editor
+        controls.enabled = false;
+        // Prevent pointer events from affecting camera
+        controls.mouseButtons = {
+          LEFT: null,
+          MIDDLE: null,
+          RIGHT: null,
+        };
+        controls.touches = {
+          ONE: null,
+          TWO: null,
+        };
+      } else {
+        // Editor: enable normal controls
+      controls.enableDamping = true;
+      controls.dampingFactor = 0.06;
+      }
+      controls.target.set(0, 1.2, 0);
+      controls.update();
+    }
+    
+    // Render state synchronization (camera + lights)
+    let renderStatePublisher: RenderStatePublisher | null = null;
+    let renderStateSubscriber: RenderStateSubscriber | null = null;
+    
+    if (isCanvasOnly) {
+      // Canvas-only: subscribe to render state (camera + lights) from editor
+      // Do NOT compute camera or lighting - only apply received state
+      renderStateSubscriber = new RenderStateSubscriber(
+        camera,
+        controls,
+        lights,
+        (cameraState: CameraState) => {
+          applyCameraState(cameraState, camera, controls);
+        }
+      );
+    } else {
+      // Editor: publish render state (camera + lights) to canvas-only windows
+      renderStatePublisher = new RenderStatePublisher(
+        camera,
+        controls,
+        lights,
+        () => getCameraState(camera, controls)
+      );
+    }
+
+    const characterGroup = new THREE.Group();
+    scene.add(characterGroup);
+    const basePos = new THREE.Vector3(0, 0, 0);
+
+    type MorphSlot = { mesh: THREE.Mesh; index: number };
+    const morphSlots = new Map<string, MorphSlot[]>();
+
+    const morphSmooth = new Map<string, number>();
+
+    let mixer: THREE.AnimationMixer | null = null;
+    let activeAction: THREE.AnimationAction | null = null;
+    let gltfRoot: THREE.Object3D | null = null;
+
+    const actions = new Map<string, THREE.AnimationAction>();
+    let initialRestSnap: Map<THREE.Bone, BoneSnapshot> | null = null;
+    let frozenRestSnap: Map<THREE.Bone, BoneSnapshot> | null = null;
+    let lastFreezeToken = restFreezeRef.current;
+
+    // ============================================================================
+    // INERTIAL WIGGLE SYSTEM (vector-based, per-axis)
+    // ============================================================================
+    // - Apply bones: ONLY DEF-breastL and DEF-breastR (write-only, matching vertex groups)
+    // - Driver bone: stable body bone for measurement (read-only)
+    // - G-vector per axis in local space
+    // - Seig spring with high damping for drag
+    // - Wiggle OFF = 100% original animation (no bone writing)
+    // ============================================================================
+    let wiggleAutoDisabled = false;
+
+    lastModeRef.current = "";
+    restAppliedRef.current = false;
+
+    const disposeObject = (root: THREE.Object3D) => {
+      root.traverse((obj) => {
+        const anyObj = obj as any;
+        if (anyObj.isMesh) {
+          const mesh = anyObj as THREE.Mesh;
+          mesh.geometry?.dispose?.();
+          const mat: any = (mesh as any).material;
+          if (Array.isArray(mat)) mat.forEach((m) => m?.dispose?.());
+          else mat?.dispose?.();
+        }
+      });
+    };
+
+    const fitToHeightAndGround = (obj: THREE.Object3D, desiredHeight: number) => {
+      const box = new THREE.Box3().setFromObject(obj);
+      const size = new THREE.Vector3();
+      box.getSize(size);
+
+      const h = size.y > 0 ? size.y : 1;
+      obj.scale.setScalar(desiredHeight / h);
+
+      const box2 = new THREE.Box3().setFromObject(obj);
+      const center = new THREE.Vector3();
+      box2.getCenter(center);
+
+      obj.position.x -= center.x;
+      obj.position.z -= center.z;
+
+      const minY = box2.min.y;
+      obj.position.y -= minY;
+
+      if (controls) {
+        controls.target.set(0, desiredHeight * 0.75, 0);
+        controls.update();
+      }
+    };
+
+    const stopAllActionsHard = () => {
+      if (!mixer) return;
+      mixer.stopAllAction();
+      actions.forEach((a) => (a.enabled = false));
+      activeAction = null;
+    };
+
+    const playByNameHard = (name: string) => {
+      if (!mixer) return;
+      const next = actions.get(name);
+      if (!next) return;
+
+      stopAllActionsHard();
+
+      next.enabled = true;
+      next.reset();
+      next.setEffectiveTimeScale(animationSpeedRef.current); // Use current animation speed
+      next.setEffectiveWeight(1);
+      next.play();
+
+      activeAction = next;
+    };
+
+    const applyRestOnce = () => {
+      if (!gltfRoot) return;
+      const snap = frozenRestSnap || initialRestSnap;
+      if (!snap) return;
+      applySnapshot(snap);
+      gltfRoot.updateMatrixWorld(true);
+      
+      // CRITICAL: Reset ALL morph targets to baseline (0) when entering REST mode
+      // This prevents morphs like tits/butt from being locked at max
+      for (const [morphKey, slots] of morphSlots.entries()) {
+        for (const slot of slots) {
+          if (slot.mesh.morphTargetInfluences) {
+            slot.mesh.morphTargetInfluences[slot.index] = 0;
+          }
+        }
+        // Also reset smooth state
+        morphSmooth.set(morphKey, 0);
+      }
+      
+          // Debug: Log morph reset for tits/butt specifically
+          if (process.env.NODE_ENV !== 'production') {
+            const titsSlots = morphSlots.get('tits');
+            const buttSlots = morphSlots.get('butt');
+            if (titsSlots && titsSlots.length > 0) {
+              const titsValue = titsSlots[0].mesh.morphTargetInfluences?.[titsSlots[0].index] || 0;
+              console.log('[REST] ONE-SHOT reset morphs - tits:', titsValue, '(should be 0)');
+            }
+            if (buttSlots && buttSlots.length > 0) {
+              const buttValue = buttSlots[0].mesh.morphTargetInfluences?.[buttSlots[0].index] || 0;
+              console.log('[REST] ONE-SHOT reset morphs - butt:', buttValue, '(should be 0)');
+            }
+            console.log('[REST] Morph reset complete. After this, UI sliders and audio will apply normally.');
+          }
+      
+      restAppliedRef.current = true;
+    };
+
+    const setMorphByKey = (name: string, value01: number) => {
+      const slots = morphSlots.get(name);
+      if (!slots || slots.length === 0) return;
+      const v = clamp01(value01);
+      for (const slot of slots) {
+        const inf = slot.mesh.morphTargetInfluences;
+        if (!inf) continue;
+        inf[slot.index] = v;
+      }
+    };
+
+    const getGain = (k: FeatureKey) => {
+      const g = featureGainRef.current?.[k];
+      return typeof g === "number" ? g : 1;
+    };
+
+    // Load model when modelUrl changes (instant swap, no transitions)
+    const shouldLoadModel = currentModelUrlRef.current !== undefined;
+    
+    if (shouldLoadModel) {
+      const loader = new GLTFLoader();
+      const urlToLoad = currentModelUrlRef.current;
+      console.log("[RendererCanvas] ✅ Loading model:", urlToLoad);
+      setDbg((d) => ({ ...d, phase: "LOADING", last: "starting GLTFLoader.load()", url: urlToLoad }));
+
+      // Reset wiggle controller on avatar reload
+      if (wiggleControllerRef.current) {
+        wiggleControllerRef.current.dispose();
+        wiggleControllerRef.current = null;
+      }
+
+      loader.load(
+        urlToLoad,
+        (gltf: GLTF) => {
+          console.log("[RendererCanvas] ✅ glb loaded:", urlToLoad);
+          setDbg((d) => ({ ...d, phase: "LOADED", err: "", last: "gltf loaded ✅" }));
+
+          const resolvedAvatarId =
+            selectedAvatarId || AVATAR_REGISTRY.find((a) => a.modelUrl === urlToLoad)?.id || "unknown";
+
+          // cleanup previous (GPU-safe disposal)
+          if (gltfRoot) {
+            characterGroup.remove(gltfRoot);
+            disposeObject(gltfRoot);
+            
+            // Clear spring-offset state (removed - no longer used)
+            
+            gltfRoot = null;
+          }
+
+          // Reset outfit map for new model
+          outfitNodeMapRef.current = new Map();
+
+          morphSlots.clear();
+          morphSmooth.clear();
+          actions.clear();
+          activeAction = null;
+
+          gltfRoot = gltf.scene;
+          characterGroup.add(gltfRoot);
+
+          // Debug: inspect where dot-prefixed names actually land after GLB import
+          // (node.name vs node.userData.name vs parent.name)
+          if (DEBUG_OUTFIT_DISCOVERY) {
+            const first: Array<{
+              name: string;
+              type: string;
+              userDataName: string;
+              parentName: string;
+            }> = [];
+            const dotHits: Array<{
+              which: string[];
+              name: string;
+              type: string;
+              userDataName: string;
+              parentName: string;
+            }> = [];
+            let i = 0;
+            gltfRoot.traverse((node) => {
+              if (i >= 50) return;
+              const nm = String(node.name || "").trim();
+              const udName = String((node as any)?.userData?.name || "").trim();
+              const parentName = String(node.parent?.name || "").trim();
+              const type = String(node.type || node.constructor?.name || "Object3D");
+
+              first.push({ name: nm, type, userDataName: udName, parentName });
+
+              const which: string[] = [];
+              if (nm.startsWith(".")) which.push("node.name");
+              if (udName.startsWith(".")) which.push("node.userData.name");
+              if (parentName.startsWith(".")) which.push("node.parent.name");
+              if (which.length) {
+                dotHits.push({ which, name: nm, type, userDataName: udName, parentName });
+              }
+              i++;
+            });
+
+            console.groupCollapsed(`[OutfitDebug] ${resolvedAvatarId} first50 + dot-hits`);
+            console.log("[OutfitDebug] first50:", first);
+            console.log("[OutfitDebug] dot-hits:", dotHits);
+            console.groupEnd();
+          }
+
+          // collect morph targets (multi-mesh)
+          // Also ensure materials have no emissive properties (no self-emission)
+          // Check for any lights inside the GLB model and disable them
+          gltfRoot.traverse((obj) => {
+            const anyObj = obj as any;
+            
+            // Disable any lights found inside the GLB model
+            if (obj instanceof THREE.Light) {
+              console.warn("[RendererCanvas] ⚠️ Found light inside GLB model:", obj.name || obj.uuid.substring(0, 8), "- disabling");
+              obj.intensity = 0;
+              obj.visible = false;
+            }
+            
+            if (anyObj.isMesh) {
+              const mesh = anyObj as THREE.Mesh;
+              
+              // Store original emissive intensity for later restoration
+              if (mesh.material) {
+                const materials = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
+                for (const mat of materials) {
+                  if (mat instanceof THREE.MeshStandardMaterial || mat instanceof THREE.MeshPhysicalMaterial) {
+                    // Minimal material tuning for skin-like materials only (reduce "plastic" look)
+                    // NOTE: Do not touch texture color spaces here:
+                    // - baseColor/emissive maps are sRGB (set by GLTFLoader)
+                    // - roughness/metalness/normal maps must stay linear
+                    if (isSkinLikeMaterial(String(mesh.name || ""), String(mat.name || ""))) {
+                      // Reduce environment reflections
+                      (mat as any).envMapIntensity = SKIN_ENV_MAP_INTENSITY;
+
+                      // Skin should not be metallic
+                      mat.metalness = SKIN_METALNESS;
+
+                      // Slightly rougher (more matte), clamped
+                      mat.roughness = clamp01f((Number.isFinite(mat.roughness) ? mat.roughness : 0.5) + SKIN_ROUGHNESS_ADD);
+
+                      // Physical extras: remove clearcoat + reduce specular if present
+                      if (mat instanceof THREE.MeshPhysicalMaterial) {
+                        mat.clearcoat = 0;
+                        const anyMat = mat as any;
+                        if (typeof anyMat.specularIntensity === "number") {
+                          anyMat.specularIntensity = Math.min(anyMat.specularIntensity, SKIN_SPECULAR_INTENSITY_MAX);
+                        }
+                      }
+                    }
+
+                    // Store original emissive intensity
+                    if (!(mat as any).__originalEmissiveIntensity) {
+                      (mat as any).__originalEmissiveIntensity = (mat as any).emissiveIntensity || 1.0;
+                    }
+                    // Set emissive to black (will be controlled by lighting assertion)
+                    mat.emissive.setRGB(0, 0, 0);
+                    (mat as any).emissiveIntensity = 0;
+                  }
+                }
+              }
+              
+              if (mesh.morphTargetInfluences && mesh.morphTargetDictionary) {
+                for (const [name, idx] of Object.entries(mesh.morphTargetDictionary)) {
+                  const key = String(name);
+                  const arr = morphSlots.get(key);
+                  if (arr) arr.push({ mesh, index: idx as number });
+                  else {
+                    morphSlots.set(key, [{ mesh, index: idx as number }]);
+                    morphSmooth.set(key, 0);
+                  }
+                }
+              }
+            }
+          });
+
+          // Discover outfit options from the loaded avatar
+          try {
+            const res = extractOutfitOptions(gltfRoot);
+            outfitNodeMapRef.current = res.idToObject;
+            onOutfitOptionsRef.current?.(resolvedAvatarId, res.options, res.emptyReason || undefined);
+
+            const shouldLog = DEBUG_OUTFIT_DISCOVERY || resolvedAvatarId === "girl3" || res.options.length === 0;
+            if (shouldLog) {
+              const s = res.debugSummary;
+              const visibleTotal = s.visibleMeshCount + s.visibleSkinnedMeshCount;
+              console.groupCollapsed(
+                `[Outfit] ${resolvedAvatarId} options=${res.options.length} (visibleMeshes=${visibleTotal})`
+              );
+              if (res.options.length === 0) {
+                console.warn("[Outfit] EMPTY:", res.emptyReason);
+              }
+              console.log("[Outfit] counts:", {
+                Mesh: s.meshCount,
+                SkinnedMesh: s.skinnedMeshCount,
+                Group: s.groupCount,
+                Bone: s.boneCount,
+                visibleMesh: s.visibleMeshCount,
+                visibleSkinnedMesh: s.visibleSkinnedMeshCount,
+              });
+              console.log("[Outfit] name samples (first ~30):", s.nameSamples);
+              console.log("[Outfit] scene tree (compact):\n" + s.tree);
+              console.log("[Outfit] candidates:", res.options.map((o) => ({ id: o.id, name: o.displayName, on: o.defaultEnabled })));
+              console.groupEnd();
+            }
+
+            // Cache Girl 3 for comparison
+            if (resolvedAvatarId === "girl3") {
+              lastGirl3OutfitDebug = { summary: res.debugSummary, options: res.options };
+            } else if (res.options.length === 0 && lastGirl3OutfitDebug) {
+              const a = res.debugSummary;
+              const b = lastGirl3OutfitDebug.summary;
+              console.groupCollapsed(`[Outfit] compare vs girl3 (${resolvedAvatarId} → empty)`);
+              console.log("[Outfit] this:", {
+                Mesh: a.meshCount,
+                SkinnedMesh: a.skinnedMeshCount,
+                Group: a.groupCount,
+                Bone: a.boneCount,
+                visibleMesh: a.visibleMeshCount,
+                visibleSkinnedMesh: a.visibleSkinnedMeshCount,
+              });
+              console.log("[Outfit] girl3:", {
+                Mesh: b.meshCount,
+                SkinnedMesh: b.skinnedMeshCount,
+                Group: b.groupCount,
+                Bone: b.boneCount,
+                visibleMesh: b.visibleMeshCount,
+                visibleSkinnedMesh: b.visibleSkinnedMeshCount,
+              });
+              console.log("[Outfit] girl3 candidates:", lastGirl3OutfitDebug.options.map((o) => o.displayName));
+              console.groupEnd();
+            }
+          } catch (e) {
+            console.warn("[RendererCanvas] Outfit scan failed:", e);
+            outfitNodeMapRef.current = new Map();
+            onOutfitOptionsRef.current?.(resolvedAvatarId, [], "Outfit scan error (see console).");
+          }
+
+          const keys = Array.from(morphSlots.keys()).sort();
+          onMorphKeysRef.current?.(keys);
+
+          fitToHeightAndGround(characterGroup, targetHeight);
+          basePos.copy(characterGroup.position);
+
+          initialRestSnap = snapshotBones(gltfRoot);
+          frozenRestSnap = null;
+          lastFreezeToken = restFreezeRef.current;
+
+          if (mixer) {
+            mixer.stopAllAction();
+            mixer = null;
+            activeAction = null;
+          }
+
+          if (gltf.animations && gltf.animations.length > 0) {
+            mixer = new THREE.AnimationMixer(gltfRoot);
+
+            // Filter to only animations starting with "ANIM-" prefix
+            const names = gltf.animations
+              .map((c) => {
+                const rawName = c.name ?? "";
+                return rawName.startsWith("ANIM-") ? rawName : null;
+              })
+              .filter((n): n is string => Boolean(n));
+            
+            onAnimationsRef.current?.(names);
+
+            // Only create actions for ANIM- prefixed clips
+            for (const clip of gltf.animations) {
+              const rawName = clip.name ?? "";
+              if (rawName.startsWith("ANIM-")) {
+              const act = mixer.clipAction(clip);
+              act.enabled = false;
+              actions.set(clip.name, act);
+              }
+            }
+          } else {
+            onAnimationsRef.current?.([]);
+          }
+
+          // ============================================================================
+          // WIGGLE TRUTH TEST: Find body mesh and verify breastL/R actually deform it
+          // ============================================================================
+          
+          // Step 1: Find the BEST body SkinnedMesh (not just first)
+          const bodyMeshCandidates: Array<{
+            mesh: THREE.SkinnedMesh;
+            name: string;
+            vertexCount: number;
+            score: number;
+          }> = [];
+          
+          gltfRoot.traverse((obj) => {
+            if ((obj as any).isSkinnedMesh) {
+              const skinnedMesh = obj as THREE.SkinnedMesh;
+              const meshName = skinnedMesh.name?.toLowerCase() || "";
+              const geometry = skinnedMesh.geometry;
+              const vertexCount = geometry.attributes.position?.count || 0;
+              
+              // Score: prefer meshes with "body", "torso", "cc_base_body" in name, or largest vertex count
+              let score = vertexCount;
+              if (meshName.includes("body") || meshName.includes("torso") || meshName.includes("cc_base")) {
+                score += 1000000; // Boost body meshes
+              }
+              
+              bodyMeshCandidates.push({
+                mesh: skinnedMesh,
+                name: skinnedMesh.name || "unnamed",
+                vertexCount,
+                score,
+              });
+            }
+          });
+          
+          // Sort by score (highest first)
+          bodyMeshCandidates.sort((a, b) => b.score - a.score);
+          
+          const chosenBodyMesh = bodyMeshCandidates.length > 0 ? bodyMeshCandidates[0].mesh : null;
+          const skeleton = chosenBodyMesh?.skeleton || null;
+          
+          console.log("[Wiggle Truth Test] Body mesh selection:", {
+            totalSkinnedMeshes: bodyMeshCandidates.length,
+            chosenMesh: chosenBodyMesh ? {
+              name: chosenBodyMesh.name,
+              vertexCount: chosenBodyMesh.geometry.attributes.position?.count || 0,
+              skeletonBonesCount: skeleton?.bones.length || 0,
+            } : null,
+            topCandidates: bodyMeshCandidates.slice(0, 5).map(c => ({
+              name: c.name,
+              vertexCount: c.vertexCount,
+              score: c.score,
+            })),
+          });
+          
+          // Step 2: Find breastL/R from chosen body mesh skeleton
+          let breastL: THREE.Bone | null = null;
+          let breastR: THREE.Bone | null = null;
+          
+          if (skeleton && chosenBodyMesh) {
+            breastL = skeleton.getBoneByName("breastL") || null;
+            breastR = skeleton.getBoneByName("breastR") || null;
+            
+            if (breastL && breastR) {
+              console.log("[Wiggle Truth Test] ✅ Found bones from body mesh skeleton:", {
+                chosenMeshName: chosenBodyMesh.name,
+                boneL: { name: breastL.name, uuid: breastL.uuid.substring(0, 12), parent: breastL.parent?.name || "none" },
+                boneR: { name: breastR.name, uuid: breastR.uuid.substring(0, 12), parent: breastR.parent?.name || "none" },
+                skeletonBonesCount: skeleton.bones.length,
+                boneLInSkeleton: skeleton.bones.includes(breastL),
+                boneRInSkeleton: skeleton.bones.includes(breastR),
+              });
+              
+              // Step 3: Direct deform test (temporary 5cm offset to verify bone affects mesh)
+              if (process.env.NODE_ENV !== 'production') {
+                const testOffset = 0.05; // 5 cm
+                const originalPosL = breastL.position.clone();
+                breastL.position.x += testOffset;
+                breastL.updateMatrixWorld(true);
+                chosenBodyMesh.skeleton.update();
+                
+                console.log("[Wiggle Truth Test] Applied test offset:", {
+                  originalPosL: originalPosL.toArray(),
+                  testPosL: breastL.position.toArray(),
+                  offset: testOffset,
+                  instruction: "VISUALLY CHECK: Does left breast move 5cm to the right?",
+                });
+                
+                // Reset after 1 frame (will be reset in next animate loop)
+                setTimeout(() => {
+                  if (breastL) {
+                    breastL.position.copy(originalPosL);
+                    console.log("[Wiggle Truth Test] Test offset reset");
+                  }
+                }, 100);
+              }
+              
+              // Step 4: Vertex weight audit (find which bones actually affect breast vertices)
+              if (process.env.NODE_ENV !== 'production') {
+                const geometry = chosenBodyMesh.geometry;
+                const skinIndex = geometry.attributes.skinIndex;
+                const skinWeight = geometry.attributes.skinWeight;
+                const position = geometry.attributes.position;
+                
+                if (skinIndex && skinWeight && position) {
+                  // Find breast region vertices (approximate: vertices with Y > threshold, X near center)
+                  const vertexCount = position.count;
+                  const breastRegionVertices: number[] = [];
+                  
+                  // Sample approach: find vertices in upper torso region
+                  // (In practice, you'd use a more sophisticated method, but this is a quick test)
+                  for (let i = 0; i < Math.min(vertexCount, 10000); i++) {
+                    const idx = i * 3;
+                    const y = position.array[idx + 1];
+                    const x = Math.abs(position.array[idx]);
+                    // Approximate breast region: Y between 0.5-1.5, X between -0.3-0.3
+                    if (y > 0.5 && y < 1.5 && x < 0.3) {
+                      breastRegionVertices.push(i);
+                    }
+                  }
+                  
+                  // Count bone influences in breast region
+                  const boneInfluences = new Map<number, number>(); // boneIndex -> total weight
+                  
+                  for (const vertIdx of breastRegionVertices.slice(0, 1000)) { // Sample up to 1000 vertices
+                    const skinIdx = vertIdx * 4;
+                    for (let j = 0; j < 4; j++) {
+                      const boneIdx = skinIndex.array[skinIdx + j];
+                      const weight = skinWeight.array[skinIdx + j];
+                      if (weight > 0.001) {
+                        boneInfluences.set(boneIdx, (boneInfluences.get(boneIdx) || 0) + weight);
+                      }
+                    }
+                  }
+                  
+                  // Find breastL/R bone indices
+                  const breastLIndex = skeleton.bones.indexOf(breastL);
+                  const breastRIndex = skeleton.bones.indexOf(breastR);
+                  
+                  // Rank top 10 bones by influence
+                  const topBones = Array.from(boneInfluences.entries())
+                    .map(([boneIdx, totalWeight]) => ({
+                      boneIdx,
+                      boneName: skeleton.bones[boneIdx]?.name || "unknown",
+                      totalWeight,
+                      isBreastL: boneIdx === breastLIndex,
+                      isBreastR: boneIdx === breastRIndex,
+                    }))
+                    .sort((a, b) => b.totalWeight - a.totalWeight)
+                    .slice(0, 10);
+                  
+                  console.log("[Wiggle Truth Test] Vertex weight audit (breast region):", {
+                    breastRegionVertexCount: breastRegionVertices.length,
+                    sampledVertices: Math.min(breastRegionVertices.length, 1000),
+                    breastLIndex,
+                    breastRIndex,
+                    top10Bones: topBones,
+                    breastLInTop10: topBones.some(b => b.isBreastL),
+                    breastRInTop10: topBones.some(b => b.isBreastR),
+                    breastLWeight: boneInfluences.get(breastLIndex) || 0,
+                    breastRWeight: boneInfluences.get(breastRIndex) || 0,
+                  });
+                }
+              }
+            } else {
+              console.warn("[Wiggle Truth Test] ⚠️ Bones not found in body mesh skeleton:", {
+                chosenMeshName: chosenBodyMesh.name,
+                breastL: breastL ? "found" : "NOT FOUND",
+                breastR: breastR ? "found" : "NOT FOUND",
+                skeletonBonesCount: skeleton.bones.length,
+                sampleBoneNames: skeleton.bones.slice(0, 20).map((b: THREE.Bone) => b.name),
+              });
+            }
+          } else {
+            console.warn("[Wiggle Truth Test] ⚠️ No body mesh or skeleton found");
+          }
+          
+          // Initialize wiggle controller with skeleton
+          // Uses breastL/R directly (no jiggle-child bones required)
+          if (skeleton) {
+            try {
+              // Initialize wiggle controller (always enabled, default 50% strength)
+              wiggleControllerRef.current = createWiggleController({
+                wigglePct: 50, // Default 50% (median)
+              });
+              
+              // Attach with bone names and parent
+              if (wiggleControllerRef.current) {
+                wiggleControllerRef.current.attach({
+                  skeleton,
+                  boneNames: ["breastL", "breastR"],
+                  parentName: "ORG-spine003",
+                  buttBoneNames: ["but_left", "but_right"],
+                  buttParentName: "torso",
+                });
+                
+                // Set initial wiggle strength
+                wiggleControllerRef.current.setParams({ wigglePct: 50 });
+                
+                console.log("[RendererCanvas] ✅ Wiggle initialized (always enabled):", {
+                  skeletonBonesCount: skeleton.bones.length,
+                  initialWigglePct: 50,
+                  breastBones: ["breastL", "breastR"],
+                  buttBones: ["but_left", "but_right"],
+                });
+              }
+            } catch (error) {
+              console.error("[RendererCanvas] Failed to create wiggle controller:", error);
+              wiggleControllerRef.current = null;
+            }
+          } else {
+            console.warn("[RendererCanvas] ⚠️ No skeleton found - cannot initialize wiggle");
+          }
+
+          lastModeRef.current = "";
+          restAppliedRef.current = false;
+
+          // Notify parent that avatar swap is complete
+          if (onAvatarSwapCompleteRef.current && resolvedAvatarId && resolvedAvatarId !== "unknown") {
+            onAvatarSwapCompleteRef.current(resolvedAvatarId);
+            console.log("[RendererCanvas] Notified parent: avatar swap complete", resolvedAvatarId, "for model", urlToLoad);
+          }
+
+          if (logMorphTargets) {
+            console.log("✅ Model loaded");
+            console.log("Morph slot keys:", keys);
+            if (gltf.animations?.length) console.log("Animation clips:", gltf.animations.map((a) => a.name));
+          }
+          
+          // DEBUG: Verify model is in scene (to diagnose white/pink canvas)
+          const tmpVec = new THREE.Vector3();
+          gltfRoot.getWorldPosition(tmpVec);
+          console.log("[DEBUG] Model in scene:", {
+            sceneChildren: scene.children.map(c => c.name || c.type || c.constructor.name),
+            characterGroupChildren: characterGroup.children.map(c => c.name || c.type || c.constructor.name),
+            gltfRootInCharacterGroup: characterGroup.children.includes(gltfRoot),
+            gltfRootWorldPos: tmpVec.toArray(),
+            gltfRootPosition: gltfRoot.position.toArray(),
+            gltfRootScale: gltfRoot.scale.toArray(),
+            cameraPosition: camera.position.toArray(),
+            cameraTarget: controls?.target?.toArray() || "no controls",
+            skinnedMeshCount: (() => {
+              let count = 0;
+              gltfRoot.traverse((obj) => {
+                if ((obj as any).isSkinnedMesh) count++;
+              });
+              return count;
+            })(),
+          });
+      },
+      undefined,
+      (err) => {
+        console.error("[RendererCanvas] ❌ Failed to load model:", err);
+        setDbg((d) => ({
+          ...d,
+          phase: "ERROR",
+          err: String((err as any)?.message ?? err),
+          last: "GLTF load ERROR",
+        }));
+        
+        // Notify parent about load error so it can revert to previous selection
+        const resolvedAvatarId = selectedAvatarId || "unknown";
+        onAvatarLoadErrorRef.current?.(resolvedAvatarId, err);
+      }
+    );
+    } // Close if (shouldLoadModel)
+
+    const clock = new THREE.Clock();
+    let rafId = 0;
+    
+    // FPS/dt tracking
+    let fpsFrameCount = 0;
+    let fpsLastTime = performance.now();
+    let fpsSum = 0;
+    let dtSum = 0;
+    let dtMax = 0;
+    let dtMin = Infinity;
+
+    const animate = () => {
+      try {
+        const dt = clock.getDelta();
+        controls?.update();
+        
+        // FPS/dt logging (every ~120 frames)
+        fpsFrameCount++;
+        const now = performance.now();
+        const elapsed = now - fpsLastTime;
+        if (elapsed >= 2000) { // Every ~2 seconds
+          const avgFPS = (fpsFrameCount / elapsed) * 1000;
+          const avgDt = dtSum / fpsFrameCount;
+          console.log('[FPS Debug] Performance (every ~2s):', {
+            avgFPS: avgFPS.toFixed(1),
+            avgDt: avgDt.toFixed(4),
+            minDt: dtMin.toFixed(4),
+            maxDt: dtMax.toFixed(4),
+            frameCount: fpsFrameCount,
+            hasSpikes: dtMax > 0.05, // >50ms is a spike
+          });
+          fpsFrameCount = 0;
+          fpsSum = 0;
+          dtSum = 0;
+          dtMax = 0;
+          dtMin = Infinity;
+          fpsLastTime = now;
+        } else {
+          fpsSum += dt;
+          dtSum += dt;
+          dtMax = Math.max(dtMax, dt);
+          dtMin = Math.min(dtMin, dt);
+        }
+      
+      // Render state sync: publisher is called AFTER lighting updates (see below)
+
+      // mode switching (REST vs clip)
+      if (gltfRoot) {
+        if (restFreezeRef.current !== lastFreezeToken) {
+          lastFreezeToken = restFreezeRef.current;
+          frozenRestSnap = snapshotBones(gltfRoot);
+          restAppliedRef.current = false;
+        }
+
+        // Use current animation
+        const animToUse = selectedAnimRef.current || REST_KEY;
+        const mode = animToUse;
+        const wasMode = lastModeRef.current;
+
+        if (mode !== wasMode) {
+          // Reset one-shot flag when mode changes (allows REST reset when entering REST again)
+          restAppliedRef.current = false;
+          lastModeRef.current = mode;
+          
+          // Debug: Log mode transition
+          if (process.env.NODE_ENV !== 'production') {
+            console.log('[Mode] Transition:', wasMode || '(initial)', '→', mode);
+          }
+          
+          // Reset wiggle controller when animation changes
+          // WiggleRig.reset() returns bones to original transform immediately
+          if (wiggleControllerRef.current) {
+            wiggleControllerRef.current.resetHard();
+          }
+
+          if (mode === REST_KEY) {
+            stopAllActionsHard();
+            if (mixer) {
+              mixer.timeScale = 0;
+              // CRITICAL: Stop all actions and update mixer to commit the stop
+              // This ensures any animation clips with morph tracks are stopped
+              mixer.update(0);
+            }
+            applyRestOnce();
+          } else {
+            if (mixer) mixer.timeScale = animationSpeedRef.current; // Use current animation speed
+            if (actions.has(mode)) playByNameHard(mode);
+          }
+        }
+
+        // Handle mode-specific setup (REST vs animation)
+        if (mode === REST_KEY) {
+          if (!restAppliedRef.current) {
+            applyRestOnce();
+          }
+          // In REST mode, mixer.timeScale is already set to 0 (line 2317)
+          // This prevents animation playback but mixer.update() will still run
+          // CRITICAL: Morphs are reset to 0 in applyRestOnce() (one-shot when entering REST)
+          // After reset, userMorphs and audio→morph mapping will apply normally in REST
+          // (they're now applied in the parameter application block that runs for both REST and animations)
+        } else {
+          // Animation mode: setup action
+          if (mixer && activeAction) {
+            activeAction.paused = !animOnRef.current;
+            // Update animation speed if it changed
+            if (activeAction.getEffectiveTimeScale() !== animationSpeedRef.current) {
+              activeAction.setEffectiveTimeScale(animationSpeedRef.current);
+            }
+          }
+        }
+        
+        // CRITICAL: Update pipeline runs for BOTH REST and animations
+        // This ensures lighting, skeleton updates, and rendering work in REST mode
+        if (mixer && gltfRoot) {
+          // ============================================================================
+          // ANIMATE LOOP: Simple and correct
+          // ============================================================================
+          // Order: clamp dt -> mixer.update -> updateMatrixWorld -> skeleton.update -> wiggle.update -> render
+          // NOTE: This runs for BOTH REST and animations
+          
+          // Clamp dt (min 1e-4, max 1/30)
+          const clampedDt = Math.max(1e-4, Math.min(dt, 1.0 / 30.0));
+          
+          // CRITICAL: mixer.update() MUST run even in REST mode
+          mixer.update(clampedDt);
+          
+          // CRITICAL: updateMatrixWorld MUST run even in REST mode
+          gltfRoot.updateMatrixWorld(true);
+          
+          // CRITICAL: skeleton.update() MUST run even in REST mode
+          // Find first skinned mesh and update its skeleton
+          let skeletonUpdated = false;
+          gltfRoot.traverse((obj) => {
+            if (!skeletonUpdated && (obj as any).isSkinnedMesh) {
+              const skinnedMesh = obj as THREE.SkinnedMesh;
+              if (skinnedMesh.skeleton) {
+                skinnedMesh.skeleton.update();
+                skeletonUpdated = true;
+              }
+            }
+          });
+          
+          
+          // Update wiggle (always enabled, strength controlled by wigglePct slider)
+          if (wiggleControllerRef.current) {
+            try {
+              // Determine mode for wiggle
+              const wiggleMode = (!activeAction || selectedAnimation === "REST" || !animOnRef.current) ? "REST" : "ANIM";
+              
+              // Update wiggle (baseline-relative spring)
+              wiggleControllerRef.current.update(clampedDt, { mode: wiggleMode });
+              
+              // Debug: Verify bone position before/after wiggle (every ~120 frames)
+              if (process.env.NODE_ENV !== 'production') {
+                if (!(window as any).__wiggleDebugFrameCount) {
+                  (window as any).__wiggleDebugFrameCount = 0;
+                }
+                (window as any).__wiggleDebugFrameCount++;
+                
+                if ((window as any).__wiggleDebugFrameCount % 120 === 0) {
+                  // Find breast bones from skeleton
+                  let debugBreastL: THREE.Bone | null = null;
+                  let debugBreastR: THREE.Bone | null = null;
+                  gltfRoot.traverse((obj) => {
+                    if ((obj as any).isSkinnedMesh) {
+                      const skel = (obj as THREE.SkinnedMesh).skeleton;
+                      if (skel) {
+                        if (!debugBreastL) debugBreastL = skel.getBoneByName("breastL") || null;
+                        if (!debugBreastR) debugBreastR = skel.getBoneByName("breastR") || null;
+                      }
+                    }
+                  });
+                  
+                  if (debugBreastL && debugBreastR) {
+                    // Read bone position AFTER wiggle.update() (same frame, right before render)
+                    const boneL = debugBreastL as THREE.Bone;
+                    const boneR = debugBreastR as THREE.Bone;
+                    const bonePosAfterWiggleL = boneL.position.clone();
+                    const bonePosAfterWiggleR = boneR.position.clone();
+                    
+                    console.log('[Wiggle Proof] Bone position after wiggle.update() (every 120 frames):', {
+                      dt: clampedDt,
+                      estimatedFPS: 1.0 / clampedDt,
+                      boneL: {
+                        name: boneL.name,
+                        position: bonePosAfterWiggleL.toArray(),
+                        parent: boneL.parent?.name || 'none',
+                      },
+                      boneR: {
+                        name: boneR.name,
+                        position: bonePosAfterWiggleR.toArray(),
+                        parent: boneR.parent?.name || 'none',
+                      },
+                      wigglePct,
+                    });
+                  }
+                }
+              }
+            } catch (error) {
+              // Never let wiggle crash the render loop
+              if (process.env.NODE_ENV !== 'production') {
+                console.error("[RendererCanvas] Error in wiggle.update():", error);
+              }
+            }
+          }
+          
+          // ============================================================================
+          // PARAMETER APPLICATION: Audio→Morphs + UI Sliders (runs for BOTH REST and animations)
+          // ============================================================================
+          // CRITICAL: This must run for both REST and animations so that:
+          // - Audio parameters work in REST
+          // - UI sliders (tits/butt/fitness) work in REST
+          // - All morph parameters are controllable regardless of animation state
+          
+          // -------- AUDIO -> MORPHS (RAW) --------
+          const f = featRef.current;
+
+          const map = featureToMorphRef.current ?? {};
+          const hasAnyRoute = FEATURE_KEYS.some((k) => (map[k]?.length ?? 0) > 0);
+
+          const routing: Partial<Record<FeatureKey, string[]>> =
+            hasAnyRoute ? map : disableDefaultRef.current ? {} : map;
+
+          const userMorphs = userMorphsRef.current ?? {};
+          const userKeys = new Set(Object.keys(userMorphs));
+
+          const desired = new Map<string, number>();
+          for (const k of morphSmooth.keys()) desired.set(k, 0);
+
+          for (const fk of FEATURE_KEYS) {
+            const targets = routing[fk];
+            if (!targets || targets.length === 0) continue;
+
+            const v = clamp01((f[fk] as number) * getGain(fk));
+            if (v <= 0) continue;
+
+            for (const mk of targets) {
+              if (userKeys.has(mk)) continue;
+              if (!morphSlots.has(mk)) continue;
+
+              const prev = desired.get(mk) ?? 0;
+              const add = Math.pow(v, 2.0);
+              desired.set(mk, clamp01(prev + add));
+            }
+          }
+
+          const kSmooth = 1 - Math.pow(1 - 0.35, dt * 60);
+
+          for (const [mk, targetVal] of desired.entries()) {
+            const prev = morphSmooth.get(mk) ?? 0;
+            const next = lerp(prev, clamp01(targetVal), kSmooth);
+            morphSmooth.set(mk, next);
+            if (!userKeys.has(mk)) setMorphByKey(mk, next);
+          }
+
+          // Apply UI sliders (userMorphs) - works in both REST and animations
+          // CRITICAL: This must run AFTER audio→morph mapping so userMorphs can override audio
+          for (const [name, val] of Object.entries(userMorphs)) {
+            if (!morphSlots.has(name)) continue;
+            setMorphByKey(name, clamp01(val));
+          }
+          
+          // Debug: Log REST apply (throttled, dev-only)
+          if (process.env.NODE_ENV !== 'production' && mode === REST_KEY) {
+            // Use a simple frame counter (increment each frame, reset at 60)
+            if (!(window as any).__restDebugFrameCount) {
+              (window as any).__restDebugFrameCount = 0;
+            }
+            (window as any).__restDebugFrameCount++;
+            
+            if ((window as any).__restDebugFrameCount % 60 === 0) {
+              const titsSlots = morphSlots.get('tits');
+              const buttSlots = morphSlots.get('butt');
+              const fitnessSlots = morphSlots.get('fitness');
+              
+              const titsSlider = userMorphs['tits'] ?? 0;
+              const buttSlider = userMorphs['butt'] ?? 0;
+              const fitnessSlider = userMorphs['fitness'] ?? 0;
+              
+              const titsActual = titsSlots?.[0]?.mesh.morphTargetInfluences?.[titsSlots[0].index] ?? 0;
+              const buttActual = buttSlots?.[0]?.mesh.morphTargetInfluences?.[buttSlots[0].index] ?? 0;
+              const fitnessActual = fitnessSlots?.[0]?.mesh.morphTargetInfluences?.[fitnessSlots[0].index] ?? 0;
+              
+              // Check if values match (slider should match actual if working correctly)
+              const titsMatch = Math.abs(titsSlider - titsActual) < 0.01;
+              const buttMatch = Math.abs(buttSlider - buttActual) < 0.01;
+              const fitnessMatch = Math.abs(fitnessSlider - fitnessActual) < 0.01;
+              
+              // Check audio features
+              const featRms = f?.rms ?? 0;
+              const featLow = f?.low ?? 0;
+              const featMid = f?.mid ?? 0;
+              const featHigh = f?.high ?? 0;
+              const featRefValid = featRms > 0 || featLow > 0 || featMid > 0 || featHigh > 0;
+              
+              console.log('[REST] Apply tick (every 60 frames):', {
+                tits: { slider: titsSlider, actual: titsActual, match: titsMatch ? '✓' : '✗' },
+                butt: { slider: buttSlider, actual: buttActual, match: buttMatch ? '✓' : '✗' },
+                fitness: { slider: fitnessSlider, actual: fitnessActual, match: fitnessMatch ? '✓' : '✗' },
+                audioActive: hasAnyRoute,
+                audioFeatures: hasAnyRoute ? Object.keys(routing).length : 0,
+                featRef: { rms: featRms, low: featLow, mid: featMid, high: featHigh },
+                featRefValid: featRefValid,
+              });
+              
+              // Warn if sliders don't match actual values (indicates something is overwriting)
+              if (!titsMatch || !buttMatch || !fitnessMatch) {
+                console.warn('[REST] WARNING: Slider values do not match actual morph values! Something may be overwriting them.');
+              }
+              
+              // Warn if featRef is stale (all zeros) when audio should be active
+              if (hasAnyRoute && !featRefValid) {
+                console.warn('[REST] WARNING: featRef appears stale (all zeros) but audio routing is active! Audio features may not be updating.');
+              }
+            }
+          }
+          
+          // Animation-specific updates (positioning, autorotate) - only for animations
+          if (mode !== REST_KEY && activeAction && animOnRef.current) {
+            // positioning + autorotate
+            const off = posOffsetRef.current;
+            characterGroup.position.set(basePos.x + off[0], basePos.y + off[1], basePos.z + off[2]);
+            if (autoRotRef.current) characterGroup.rotation.y += 0.35 * dt;
+          } // End of animation-specific positioning/autorotate
+          
+          // CRITICAL: Lighting and skeleton updates run for BOTH REST and animations
+          // This ensures REST mode gets proper lighting
+          
+          // Update skeleton (required for proper rendering in both REST and animation modes)
+          // Find first skinned mesh and update its skeleton (already done above in wiggle section)
+          
+          // Update per-light intensities based on configs (ONLY in editor, NOT in canvas-only)
+          // Canvas-only receives final intensities via render state sync
+          // CRITICAL: This runs for BOTH REST and animations
+          if (!isCanvasOnly) {
+            const configs = lightConfigsRef.current;
+            const computedParams = computedParametersRef.current;
+            
+            // Calculate total fixture intensity (for assertion)
+            let totalFixtureIntensityRaw = 0;
+            
+            for (const [lightId, light] of lights) {
+              const config = configs[lightId] || { baseIntensity: 50, modSource: "Manual" };
+              
+              // DEFINITIVE INTENSITY MODEL (NON-NEGOTIABLE):
+              // If Manual: finalIntensity = clamp(manualSlider, 0, 1)
+              // If audio-mapped: finalIntensity = clamp(audioParamNormalized, 0, 1)
+              // NO MULTIPLICATION - audio mode completely overrides manual slider
+              
+              let targetIntensity01: number;
+              if (config.modSource === "Manual") {
+                // Manual mode: use slider value directly
+                const sliderNormalized = clamp01(config.baseIntensity / 100);
+                targetIntensity01 = sliderNormalized;
+              } else {
+                // Audio-mapped mode: use audio parameter value directly (no multiplication by slider)
+                const audioNormalized = clamp01(getAudioModValue(config.modSource, computedParams));
+                targetIntensity01 = audioNormalized;
+              }
+              
+              // Accumulate for total intensity check
+              totalFixtureIntensityRaw += targetIntensity01;
+              
+              // Smooth intensity (optional UI smoothing, but target is linear)
+              const prev = smoothedLightIntensitiesRef.current[lightId] || 0;
+              const smoothed = lerp(prev, targetIntensity01, LIGHT_SMOOTH_RATE);
+              smoothedLightIntensitiesRef.current[lightId] = smoothed;
+              
+              // Apply to light: DIRECT LINEAR INTENSITY (NO MULTIPLIERS, NO DEFAULTS)
+              // This is the ONLY place where we set light.intensity (in editor)
+              const LIGHT_MAX = 1.5;
+              light.intensity = Math.min(smoothed * LIGHT_MAX, LIGHT_MAX);
+              
+              // Top light: update position (position logic is separate from intensity)
+              if (lightId === "Top") {
+                const cameraForward = new THREE.Vector3();
+                camera.getWorldDirection(cameraForward);
+                const topPos = getTopLightPosition(smoothed, { x: cameraForward.x, y: cameraForward.y, z: cameraForward.z });
+                top.position.set(topPos[0], topPos[1], topPos[2]);
+              }
+              
+              // Keep light color white (no color/saturation/hue changes)
+              if (light instanceof THREE.DirectionalLight || light instanceof THREE.AmbientLight) {
+                light.color.setRGB(1, 1, 1); // Pure white, no color modulation
+              }
+            }
+            
+            // Publish render state update (camera + final light intensities)
+            // Send updates frequently enough to follow audio (throttled to 30fps in publisher)
+            if (renderStatePublisher) {
+              renderStatePublisher.publishIfChanged();
+            }
+          }
+          
+          // CHECK 3: Canvas-only must NOT compute or overwrite light intensities
+          // (Light intensities are ONLY set from received render state via subscriber)
+          
+          // ASSERTION: If all fixture intensities are effectively 0, enforce complete darkness
+          // ONLY in editor (canvas-only receives final intensities via sync, no computation)
+          // CRITICAL: This runs for BOTH REST and animations
+          if (!isCanvasOnly) {
+            const EPSILON = 0.001; // Threshold for "effectively zero"
+            const totalFixtureIntensity = Object.values(smoothedLightIntensitiesRef.current).reduce((a, b) => a + b, 0);
+            
+            if (totalFixtureIntensity <= EPSILON) {
+              // Enforce: all scene lights intensity = 0
+              for (const [, light] of lights) {
+                if (light instanceof THREE.DirectionalLight || light instanceof THREE.AmbientLight) {
+                  light.intensity = 0;
+                }
+              }
+              
+              // Enforce: disable environment lighting (if it exists)
+              // Keep scene.background for visual background, but remove environment lighting
+              if (scene.environment) {
+                scene.environment = null;
+              }
+              
+              // Enforce: disable material emissive (multiply by 0)
+              scene.traverse((obj) => {
+                if (obj instanceof THREE.Mesh && obj.material) {
+                  const materials = Array.isArray(obj.material) ? obj.material : [obj.material];
+                  for (const mat of materials) {
+                    if (mat instanceof THREE.MeshStandardMaterial || mat instanceof THREE.MeshPhysicalMaterial) {
+                      // Store original emissive intensity if not already stored
+                      if (!(mat as any).__originalEmissiveIntensity) {
+                        (mat as any).__originalEmissiveIntensity = (mat as any).emissiveIntensity || 1.0;
+                      }
+                      // Set emissive intensity to 0 when all lights are off
+                      (mat as any).emissiveIntensity = 0;
+                    }
+                  }
+                }
+              });
+            } else {
+              // Restore original emissive intensity when lights are on
+              scene.traverse((obj) => {
+                if (obj instanceof THREE.Mesh && obj.material) {
+                  const materials = Array.isArray(obj.material) ? obj.material : [obj.material];
+                  for (const mat of materials) {
+                    if (mat instanceof THREE.MeshStandardMaterial || mat instanceof THREE.MeshPhysicalMaterial) {
+                      if ((mat as any).__originalEmissiveIntensity !== undefined) {
+                        (mat as any).emissiveIntensity = (mat as any).__originalEmissiveIntensity;
+                      }
+                    }
+                  }
+                }
+              });
+            }
+          }
+          
+          // DEBUG: Log lighting state (only when enabled)
+          if (LIGHTING_DEBUG_ENABLED && Math.random() < 0.01) {
+            // Log ~1% of frames to avoid spam
+            logLightingDebug();
+          }
+
+          // Apply outfit visibility toggles (instant)
+          // Only affects object.visible (no materials/colors/lighting changes).
+          if (gltfRoot && outfitNodeMapRef.current.size > 0) {
+            const vis = outfitVisibilityRef.current;
+            for (const [id, obj] of outfitNodeMapRef.current.entries()) {
+              const desired = vis[id];
+              if (typeof desired === "boolean") obj.visible = desired;
+            }
+          }
+
+          // DEBUG: Log render calls (throttled to every ~120 frames ≈ 2 seconds at 60fps)
+          if (typeof window !== "undefined" && process.env.NODE_ENV !== 'production') {
+            const frameCount = (window as any).__renderFrameCount || 0;
+            (window as any).__renderFrameCount = frameCount + 1;
+            if (frameCount % 120 === 0) {
+              console.log("[DEBUG] Render loop active:", {
+                frame: frameCount,
+                mode: mode === REST_KEY ? "REST" : mode,
+                sceneChildren: scene.children.length,
+                gltfRootExists: !!gltfRoot,
+                gltfRootInScene: gltfRoot ? scene.children.some(c => c === gltfRoot || (c as any).children?.includes(gltfRoot)) : false,
+                mixerExists: !!mixer,
+                mixerTime: mixer?.time || 0,
+                activeAction: activeAction?.getClip().name || "none",
+                lightIntensities: Array.from(lights.entries()).map(([id, light]) => ({
+                  id,
+                  intensity: light.intensity,
+                })),
+              });
+            }
+          }
+          
+          // CRITICAL: Always render (for both REST and animations)
+          renderer.render(scene, camera);
+        } // End of if (mixer && gltfRoot) - update pipeline
+      } // End of if (gltfRoot) - animation handling
+      
+      // CRITICAL: Always render, even if conditions above aren't met
+      // This prevents white/pink canvas when model isn't loaded yet
+      if (!gltfRoot || !mixer || !activeAction || !animOnRef.current) {
+        renderer.render(scene, camera);
+      }
+    } catch (error) {
+        // Never let animate loop crash - always continue rendering
+        console.error("[RendererCanvas] Error in animate loop:", error);
+        try {
+          renderer.render(scene, camera);
+        } catch (renderError) {
+          console.error("[RendererCanvas] Error in renderer.render():", renderError);
+        }
+      }
+      
+      // Always schedule next frame, even if there was an error
+      rafId = requestAnimationFrame(animate);
+    };
+
+    animate();
+
+    const onResize = () => {
+      const w = mount.clientWidth;
+      const h = mount.clientHeight;
+      camera.aspect = w / Math.max(1, h);
+      camera.updateProjectionMatrix();
+      renderer.setSize(w, h);
+      renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+      setDbg((d) => ({ ...d, w, h, last: `resize ${w}x${h}` }));
+    };
+
+    window.addEventListener("resize", onResize);
+
+      return () => {
+        cancelAnimationFrame(rafId);
+        window.removeEventListener("resize", onResize);
+        controls?.dispose();
+        
+        // Cleanup render state sync
+        renderStatePublisher?.destroy();
+        renderStateSubscriber?.destroy();
+
+        if (mixer) {
+          mixer.stopAllAction();
+          mixer = null;
+          activeAction = null;
+        }
+
+        if (gltfRoot) {
+          characterGroup.remove(gltfRoot);
+          disposeObject(gltfRoot);
+          gltfRoot = null;
+        }
+
+        scene.remove(characterGroup);
+
+        renderer.dispose();
+        renderer.domElement.remove();
+      };
+  }, [enableOrbitControls, isCanvasOnly, logMorphTargets, modelUrl, selectedAvatarId, targetHeight, selectedAnimation]);
+
+  return (
+    <div
+      style={{
+        position: "relative",
+        width: "100%",
+        height: "100%",
+        overflow: "hidden",
+        background: "#c0abb2ff",
+      }}
+    >
+      <div ref={mountRef} style={{ position: "absolute", inset: 0 }} />
+
+      {/* ✅ Visible model debug (hidden in canvas-only window) */}
+      {!isCanvasOnly && (
+      <div
+        style={{
+          position: "absolute",
+          left: 12,
+          bottom: 12,
+          padding: "8px 10px",
+          borderRadius: 10,
+          border: "1px solid rgba(255,255,255,0.12)",
+          background: "rgba(0,0,0,0.50)",
+          color: "white",
+          fontFamily: "monospace",
+          fontSize: 11,
+          pointerEvents: "auto",
+          maxWidth: 420,
+        }}
+      >
+        <div style={{ fontWeight: 700, opacity: 0.9 }}>
+          MODEL {dbg.phase}
+          <span style={{ opacity: 0.6, marginLeft: 8 }}>{dbg.w}×{dbg.h}</span>
+        </div>
+        <div style={{ opacity: 0.75, marginTop: 6, wordBreak: "break-all" }}>url: {dbg.url}</div>
+        <div style={{ opacity: 0.6, marginTop: 6 }}>last: {dbg.last}</div>
+        {dbg.phase === "ERROR" && dbg.err ? (
+          <div style={{ opacity: 0.95, marginTop: 8, color: "rgba(255,78,66,1)" }}>err: {dbg.err}</div>
+        ) : null}
+        
+      </div>
+      )}
+    </div>
+  );
+}

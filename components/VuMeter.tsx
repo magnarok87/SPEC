@@ -1,0 +1,434 @@
+"use client";
+
+import React, { useEffect, useRef, useState, useMemo } from "react";
+
+type VuMeterProps = {
+  label: string;
+  value: number; // 0..1 normalized OR 0..100 linear value (will be normalized to 0-100)
+  isIntensity?: boolean; // true for INTENSITY (more aggressive), false for MOOD (calmer)
+};
+
+/**
+ * Professional Analog VU Meter Component
+ * 
+ * Studio-grade analog power meter with:
+ * - Deep dark background matching SPEC canvas
+ * - Needle indicator pointing to current value (0-100)
+ * - Gradient arc: amber (left) → off-white (center) → orange/red (right)
+ * - Mechanical motion with inertia
+ * - Instrumental typography
+ * 
+ * IMPORTANT: Values are linear 0-100, NOT decibels. Scale shows 0-100.
+ * Only the needle indicates the value; no inner fill.
+ */
+export default function VuMeter({ label, value, isIntensity = false }: VuMeterProps) {
+  // Normalize input: if value is 0..1, scale to 0..100; if already 0..100, use as-is
+  const normalizedInput = value > 1.0 ? value : value * 100;
+  
+  // Needle motion only (fast with inertia)
+  const [needleValue, setNeedleValue] = useState(0);
+  const needleVelocityRef = useRef(0);
+  const lastUpdateRef = useRef<number>(performance.now());
+  const animationFrameRef = useRef<number | null>(null);
+
+  // Mechanical motion: needle (fast with inertia)
+  useEffect(() => {
+    const update = () => {
+      const now = performance.now();
+      const dt = (now - lastUpdateRef.current) / 1000; // Convert to seconds
+      lastUpdateRef.current = now;
+
+      if (dt <= 0 || dt > 0.1) {
+        animationFrameRef.current = requestAnimationFrame(update);
+        return;
+      }
+
+      const clampedValue = Math.max(0, Math.min(100, normalizedInput));
+      
+      // Motion parameters: INTENSITY is more aggressive, MOOD is calmer
+      const needleAttackHz = isIntensity ? 15.0 : 10.0; // Needle attack (faster)
+      const needleReleaseHz = isIntensity ? 2.0 : 1.5; // Needle release
+      const needleDamping = isIntensity ? 0.85 : 0.90; // Needle inertia damping
+      const needleOvershootFactor = isIntensity ? 0.10 : 0.06; // Needle overshoot
+      
+      // Needle: faster, with inertia and overshoot
+      setNeedleValue((prev) => {
+        const target = clampedValue;
+        const error = target - prev;
+        const isRising = error > 0;
+        
+        // Spring-damper system for mechanical feel
+        const hz = isRising ? needleAttackHz : needleReleaseHz;
+        const springForce = error * (2 * Math.PI * hz) ** 2;
+        
+        // Update velocity
+        needleVelocityRef.current = needleVelocityRef.current * needleDamping + springForce * dt;
+        
+        // Apply exponential smoothing with velocity contribution
+        const alpha = 1.0 - Math.exp(-2 * Math.PI * hz * Math.max(0.0005, dt));
+        let newValue = prev + error * alpha;
+        
+        // Add velocity contribution for inertia
+        newValue += needleVelocityRef.current * dt;
+        
+        // Overshoot on rising peaks
+        if (isRising && error > 10) {
+          const overshoot = error * needleOvershootFactor;
+          newValue = Math.min(newValue, target + overshoot);
+        }
+        
+        // Gentle settling when very close to target
+        if (Math.abs(error) < 0.5) {
+          newValue = prev + (target - prev) * 0.2;
+          needleVelocityRef.current *= 0.9; // Dampen velocity when settling
+        }
+        
+        // Clamp
+        newValue = Math.max(0, Math.min(100, newValue));
+        
+        return newValue;
+      });
+
+      animationFrameRef.current = requestAnimationFrame(update);
+    };
+
+    animationFrameRef.current = requestAnimationFrame(update);
+
+    return () => {
+      if (animationFrameRef.current !== null) {
+        cancelAnimationFrame(animationFrameRef.current);
+      }
+    };
+  }, [normalizedInput, isIntensity]);
+
+  // Avoid SSR/client hydration mismatches from tiny float differences (Node vs browser Math trig).
+  // Round SVG coordinates to a stable precision.
+  const r = (n: number) => Math.round(n * 10000) / 10000;
+
+  // ============================================================================
+  // ANGULAR COORDINATE SYSTEM (SINGLE SOURCE OF TRUTH)
+  // ============================================================================
+  
+  // Angular offset: -90° to correct rotation (arc was 90° too late/clockwise)
+  const ANGLE_OFFSET_DEG = -90;
+  
+  // Base angles for value mapping (before offset)
+  // value 0 → -90°, value 50 → 0°, value 100 → +90°
+  const valueToBaseAngle = (val: number): number => {
+    const normalized = val / 100; // 0..1
+    return -90 + normalized * 180; // -90 to +90 degrees
+  };
+  
+  // Apply offset to get final angle for rendering (arc, ticks, labels)
+  const valueToAngle = (val: number): number => {
+    return valueToBaseAngle(val) + ANGLE_OFFSET_DEG;
+  };
+
+  // Needle-specific offset: +90° clockwise to match corrected scale
+  const NEEDLE_OFFSET_DEG = +90;
+  
+  // Needle angle: apply both base offset and needle-specific offset
+  const needleAngle = valueToAngle(needleValue) + NEEDLE_OFFSET_DEG;
+
+  // Arc start/end angles (with offset applied)
+  const arcStart = valueToAngle(0);   // Left endpoint (value 0)
+  const arcEnd = valueToAngle(100);   // Right endpoint (value 100)
+  const arcMid = valueToAngle(50);    // Top center (value 50)
+
+  // Scale markings: 0-100 scale
+  // Major labels: 0, 25, 50, 75, 100
+  // Minor ticks: every 10 (10, 20, 30, 40, 60, 70, 80, 90)
+  const majorMarks = [0, 25, 50, 75, 100];
+  const minorMarks = [10, 20, 30, 40, 60, 70, 80, 90];
+  const allMarks = [...majorMarks, ...minorMarks].sort((a, b) => a - b);
+
+  const size = 160; // Overall meter size
+  const height = size * 0.65;
+  const centerX = size / 2;
+  const centerY = height * 0.75; // Position center dot lower (above label)
+  const radius = size * 0.35; // Arc radius
+
+  // Needle length: must stay inside arc bounds
+  const needleLength = radius * 0.9; // Slightly shorter than radius to stay inside
+
+  // Read theme colors from CSS variables (client-side only to avoid hydration mismatch)
+  const meterRef = useRef<HTMLDivElement | null>(null);
+  const [themeColors, setThemeColors] = useState<{
+    arc0: string;
+    arc50: string;
+    arc100: string;
+    needle: string;
+    label: string;
+    value: string;
+    tickMajor: string;
+    tickMinor: string;
+    bg: string;
+  }>({
+    arc0: "rgba(200,160,100,0.4)",
+    arc50: "rgba(240,235,220,0.6)",
+    arc100: "rgba(255,120,80,0.6)",
+    needle: "rgba(255,240,220,0.95)",
+    label: "rgba(200,190,175,0.6)",
+    value: "rgba(240,235,220,0.8)",
+    tickMajor: "rgba(240,235,220,0.5)",
+    tickMinor: "rgba(200,180,150,0.3)",
+    bg: "#07070a",
+  });
+  
+  const arcGradientId = `arcGradient-${label.replace(/\s+/g, '-')}`;
+  const needleGlowId = `needleGlow-${label.replace(/\s+/g, '-')}`;
+  
+  // Read CSS variables and watch for theme changes
+  useEffect(() => {
+    if (typeof document === 'undefined') return;
+    
+    const getCSSVar = (varName: string, fallback: string): string => {
+      const value = getComputedStyle(document.body).getPropertyValue(varName).trim();
+      return value || fallback;
+    };
+    
+    const updateThemeColors = () => {
+      setThemeColors({
+        arc0: getCSSVar("--vu-arc-color-0", "rgba(200,160,100,0.4)"),
+        arc50: getCSSVar("--vu-arc-color-50", "rgba(240,235,220,0.6)"),
+        arc100: getCSSVar("--vu-arc-color-100", "rgba(255,120,80,0.6)"),
+        needle: getCSSVar("--vu-needle-color", "rgba(255,240,220,0.95)"),
+        label: getCSSVar("--vu-label-color", "rgba(200,190,175,0.6)"),
+        value: getCSSVar("--vu-value-color", "rgba(240,235,220,0.8)"),
+        tickMajor: getCSSVar("--vu-tick-color-major", "rgba(240,235,220,0.5)"),
+        tickMinor: getCSSVar("--vu-tick-color-minor", "rgba(200,180,150,0.3)"),
+        bg: getCSSVar("--vu-bg", "#07070a"),
+      });
+    };
+    
+    // Initial read
+    updateThemeColors();
+    
+    // Watch for class changes on body (UI style changes)
+    const observer = new MutationObserver((mutations) => {
+      for (const mutation of mutations) {
+        if (mutation.type === 'attributes' && mutation.attributeName === 'class') {
+          // UI style class changed, re-read CSS variables
+          updateThemeColors();
+          break;
+        }
+      }
+    });
+    
+    observer.observe(document.body, {
+      attributes: true,
+      attributeFilter: ['class'],
+    });
+    
+    return () => {
+      observer.disconnect();
+    };
+  }, []);
+
+  return (
+    <div
+      ref={meterRef}
+      className="ui-vu-meter"
+      style={{
+        position: "relative",
+        width: size,
+        height: height,
+        display: "flex",
+        flexDirection: "column",
+        alignItems: "center",
+      }}
+    >
+      {/* Deep dark background matching SPEC canvas */}
+      <div
+        style={{
+          position: "absolute",
+          inset: 0,
+          background: "var(--vu-bg, #07070a)",
+          borderRadius: 4,
+        }}
+      />
+
+      {/* SVG for meter scale and needle */}
+      <svg
+        width={size}
+        height={height}
+        style={{
+          position: "relative",
+          zIndex: 1,
+        }}
+      >
+        <defs>
+          {/* Arc gradient: theme-aware colors */}
+          <linearGradient id={arcGradientId} x1="0%" y1="0%" x2="100%" y2="0%">
+            <stop offset="0%" stopColor={themeColors.arc0} />
+            <stop offset="30%" stopColor={themeColors.arc0} />
+            <stop offset="50%" stopColor={themeColors.arc50} />
+            <stop offset="70%" stopColor={themeColors.arc100} />
+            <stop offset="100%" stopColor={themeColors.arc100} />
+          </linearGradient>
+          
+          {/* Needle glow filter */}
+          <filter id={needleGlowId}>
+            <feGaussianBlur stdDeviation="1.5" result="coloredBlur" />
+            <feMerge>
+              <feMergeNode in="coloredBlur" />
+              <feMergeNode in="SourceGraphic" />
+            </feMerge>
+          </filter>
+        </defs>
+        
+        {/* Base arc (outline only, no fill) */}
+        <path
+          d={`M ${r(centerX + radius * Math.cos((arcStart * Math.PI) / 180))} ${r(
+            centerY + radius * Math.sin((arcStart * Math.PI) / 180)
+          )} A ${radius} ${radius} 0 0 1 ${r(centerX + radius * Math.cos((arcEnd * Math.PI) / 180))} ${r(
+            centerY + radius * Math.sin((arcEnd * Math.PI) / 180)
+          )}`}
+          stroke={`url(#${arcGradientId})`}
+          strokeWidth={3}
+          fill="none"
+          strokeLinecap="round"
+        />
+
+        {/* Tick marks and labels (0-100 scale) */}
+        {allMarks.map((markValue) => {
+          const angle = valueToAngle(markValue);
+          const isMajor = majorMarks.includes(markValue);
+          const tickLength = isMajor ? 6 : 3;
+          const angleRad = (angle * Math.PI) / 180;
+          const x1 = r(centerX + radius * Math.cos(angleRad));
+          const y1 = r(centerY + radius * Math.sin(angleRad));
+          const x2 = r(centerX + (radius + tickLength) * Math.cos(angleRad));
+          const y2 = r(centerY + (radius + tickLength) * Math.sin(angleRad));
+
+          return (
+            <g key={markValue}>
+              <line
+                x1={x1}
+                y1={y1}
+                x2={x2}
+                y2={y2}
+                stroke={isMajor ? themeColors.tickMajor : themeColors.tickMinor}
+                strokeWidth={isMajor ? 1 : 0.5}
+              />
+              {/* Only show labels for major marks */}
+              {isMajor && (
+                <text
+                  x={r(centerX + (radius + tickLength + 6) * Math.cos(angleRad))}
+                  y={r(centerY + (radius + tickLength + 6) * Math.sin(angleRad))}
+                  fill={themeColors.label}
+                  fontSize={8}
+                  fontFamily="monospace"
+                  fontWeight={500}
+                  textAnchor="middle"
+                  dominantBaseline="middle"
+                  transform={`rotate(${angle} ${r(centerX + (radius + tickLength + 6) * Math.cos(angleRad))} ${r(
+                    centerY + (radius + tickLength + 6) * Math.sin(angleRad)
+                  )})`}
+                  style={{
+                    textRendering: "geometricPrecision",
+                  }}
+                >
+                  {markValue}
+                </text>
+              )}
+            </g>
+          );
+        })}
+
+        {/* Center hub (pivot point for needle) */}
+        <circle
+          cx={centerX}
+          cy={centerY}
+          r={4}
+          fill={themeColors.bg}
+          stroke={themeColors.tickMinor}
+          strokeWidth={0.5}
+        />
+
+        {/* Needle: rotates around center hub, extends outward */}
+        <g transform={`translate(${centerX}, ${centerY})`}>
+          <g
+            transform={`rotate(${needleAngle})`}
+            style={{
+              transformOrigin: "0 0", // Pivot at center (0,0 relative to translate)
+            }}
+          >
+            {/* Needle shadow for depth */}
+            <line
+              x1={0.5}
+              y1={0.5}
+              x2={0.5}
+              y2={-needleLength}
+              stroke="rgba(0,0,0,0.4)"
+              strokeWidth={2.5}
+              strokeLinecap="round"
+            />
+            {/* Main needle */}
+            <line
+              x1={0}
+              y1={0}
+              x2={0}
+              y2={-needleLength}
+              stroke={themeColors.needle}
+              strokeWidth={2}
+              strokeLinecap="round"
+              filter={`url(#${needleGlowId})`}
+            />
+            {/* Needle highlight */}
+            <line
+              x1={-0.3}
+              y1={0}
+              x2={-0.3}
+              y2={-needleLength}
+              stroke={themeColors.needle}
+              strokeWidth={1}
+              strokeLinecap="round"
+              opacity={0.6}
+            />
+          </g>
+        </g>
+      </svg>
+
+      {/* Label and live value display */}
+      <div
+        style={{
+          position: "absolute",
+          bottom: 6,
+          left: "50%",
+          transform: "translateX(-50%)",
+          display: "flex",
+          flexDirection: "column",
+          alignItems: "center",
+          gap: 2,
+        }}
+      >
+        <div
+          style={{
+            fontSize: 9,
+            fontWeight: 500,
+            fontFamily: "monospace",
+            color: themeColors.label,
+            textTransform: "uppercase",
+            letterSpacing: 2,
+            textRendering: "geometricPrecision",
+          }}
+        >
+          {label}
+        </div>
+        {/* Live value display (0-100 integer) */}
+        <div
+          style={{
+            fontSize: 10,
+            fontWeight: 600,
+            fontFamily: "monospace",
+            color: themeColors.value,
+            textRendering: "geometricPrecision",
+          }}
+        >
+          {Math.round(needleValue)}
+        </div>
+      </div>
+    </div>
+  );
+}

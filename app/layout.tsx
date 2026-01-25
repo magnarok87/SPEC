@@ -1,5 +1,13 @@
 import "./globals.css";
-import DebugCard from "@/components/DebugCard";
+
+// Use system fonts instead of Google Fonts to avoid build failures
+// Inter font from Google Fonts can be re-enabled once network is stable
+// import { Inter } from "next/font/google";
+// const inter = Inter({
+//   subsets: ["latin"],
+//   display: "swap",
+//   variable: "--font-inter",
+// });
 
 export default function RootLayout({
   children,
@@ -8,11 +16,8 @@ export default function RootLayout({
 }) {
   return (
     <html lang="en">
-      <body>
+      <body className="ui-style-base">
         {children}
-
-        {/* 🔧 Global debug panel */}
-        <DebugCard />
       </body>
     </html>
   );

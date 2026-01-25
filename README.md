@@ -1,5 +1,32 @@
 This is a [Next.js](https://nextjs.org) project bootstrapped with [`create-next-app`](https://nextjs.org/docs/app/api-reference/cli/create-next-app).
 
+## Golden State (Fallback)
+
+**Golden State Files:** `*_GOLDEN.tsx/ts` (created manually as fallback)
+
+**What works in golden state:**
+- Stable wiggle system with `but_left`/`but_right` bones
+- Dynamic model dropdown (reads from `/public/models/` via API)
+- Single wiggle slider (0-100%) controlling all wiggle parameters
+- Proper baseline/undo-apply system preventing drift
+- Spring physics with reactivity/smoothness/maxOffset controls
+- Safety resets and error handling
+- Model loading error recovery
+
+**Files preserved:**
+- `lib/Wiggle_GOLDEN.ts`
+- `components/RendererCanvas_GOLDEN.tsx`
+- `app/play/page_GOLDEN.tsx`
+- `app/api/models/route_GOLDEN.ts`
+
+**To restore golden state:**
+```bash
+cp lib/Wiggle_GOLDEN.ts lib/Wiggle.ts
+cp components/RendererCanvas_GOLDEN.tsx components/RendererCanvas.tsx
+cp app/play/page_GOLDEN.tsx app/play/page.tsx
+cp app/api/models/route_GOLDEN.ts app/api/models/route.ts
+```
+
 ## Getting Started
 
 First, run the development server:
