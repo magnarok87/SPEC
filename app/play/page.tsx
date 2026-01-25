@@ -263,21 +263,12 @@ export default function PlayPage() {
   const rendererRef = useRef<THREE.WebGLRenderer | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   
-  // HIG uses KeyLight intensity as reference (or 0.5 default)
+  // HIG uses INTENSITY from lighting system (vuIntensity) - this is the actual INTENSITY value
   // Defined as a regular function to access current state values
-  // Uses same logic as RendererCanvas: Manual = slider, audio = audio param directly
   const getCurrentIntensityForHIG = () => {
-    const keyLightConfig = lightConfigs["KeyLight"];
-    if (!keyLightConfig) return 0.5;
-    
-    if (keyLightConfig.modSource === "Manual") {
-      // Manual mode: use slider value directly
-      return clamp01(keyLightConfig.baseIntensity / 100);
-    } else {
-      // Audio-mapped mode: use audio parameter value directly (no multiplication)
-      const audioValue = computedParameters[keyLightConfig.modSource as ParameterId];
-      return clamp01(audioValue !== undefined ? audioValue : 0);
-    }
+    // Always use vuIntensity (INTENSITY from computeAutoLighting) - this is the actual intensity value
+    // vuIntensity is computed from computeAutoLighting and represents the real-time INTENSITY
+    return clamp01(vuIntensity);
   };
 
   // Load parameter settings from localStorage on mount

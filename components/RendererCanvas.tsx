@@ -715,6 +715,26 @@ const featRef = useRef<AudioFeatures>({
 
   // NOTE: applyTargetsRef removed - now using applyBoneLRef and applyBoneRRef directly
   
+  // Ensure outfit options are always loaded, even if callback was missed
+  // This effect re-calls onOutfitOptions whenever selectedAvatarId changes and we have outfit data
+  useEffect(() => {
+    // Check if we have stored outfit data from a previous load
+    const lastOutfitData = (window as any).__lastOutfitData;
+    if (lastOutfitData && onOutfitOptions && selectedAvatarId) {
+      // Re-call onOutfitOptions to ensure UI always has outfit data
+      // This handles cases where the callback was missed or model was already loaded
+      const currentAvatarId = selectedAvatarId || lastOutfitData.avatarId;
+      if (currentAvatarId === lastOutfitData.avatarId) {
+        // Use a small delay to ensure callback is registered
+        const timeoutId = setTimeout(() => {
+          if (onOutfitOptions) {
+            onOutfitOptions(currentAvatarId, lastOutfitData.options, lastOutfitData.emptyReason);
+          }
+        }, 100);
+        return () => clearTimeout(timeoutId);
+      }
+    }
+  }, [selectedAvatarId, onOutfitOptions]);
 
   useEffect(() => {
     console.log("[RendererCanvas] useEffect start", { modelUrl, selectedAvatarId });
@@ -1357,7 +1377,20 @@ const featRef = useRef<AudioFeatures>({
           try {
             const res = extractOutfitOptions(gltfRoot);
             outfitNodeMapRef.current = res.idToObject;
-            onOutfitOptionsRef.current?.(resolvedAvatarId, res.options, res.emptyReason || undefined);
+            // Always call onOutfitOptions when outfits are discovered
+            // This ensures outfits are always loaded in all states (REST, ANIM, etc.)
+            // Store outfit data for potential re-call if callback was missed
+            const outfitData = {
+              avatarId: resolvedAvatarId,
+              options: res.options,
+              emptyReason: res.emptyReason || undefined
+            };
+            (window as any).__lastOutfitData = outfitData;
+            
+            // Call callback immediately
+            if (onOutfitOptionsRef.current) {
+              onOutfitOptionsRef.current(outfitData.avatarId, outfitData.options, outfitData.emptyReason);
+            }
 
             const shouldLog = DEBUG_OUTFIT_DISCOVERY || resolvedAvatarId === "girl3" || res.options.length === 0;
             if (shouldLog) {
@@ -2002,6 +2035,13 @@ const featRef = useRef<AudioFeatures>({
 
           // Only apply if dirty (or not in REST mode)
           if (mode !== REST_KEY || restDirtyRef.current) {
+            // MECHANICAL 1:1 APPLY with minimal visual smoothing
+            // All analysis, filtering and smoothing happens BEFORE mapped (in audio pipeline)
+            // After mapped: direct 1:1 target, with minimal visual smoothing to reduce frame noise
+            // No fallback, no peak/hold, no state, no time/trigger-based logic
+            
+            const SMOOTH = 0.15; // Minimal visual smoothing (0.1-0.2 max), just to dampen frame noise
+            
             const desired = new Map<string, number>();
             for (const k of morphSmooth.keys()) desired.set(k, 0);
 
@@ -2009,26 +2049,41 @@ const featRef = useRef<AudioFeatures>({
               const targets = routing[fk];
               if (!targets || targets.length === 0) continue;
 
-              const v = clamp01((f[fk] as number) * getGain(fk));
-              if (v <= 0) continue;
+              // mapped = clamp01(raw * gain) - this is the final mapped value from audio pipeline
+              const mappedRaw = (f[fk] as number) * getGain(fk);
+              const mapped01 = clamp01(Number.isFinite(mappedRaw) ? mappedRaw : 0);
+              if (mapped01 <= 0) continue;
 
               for (const mk of targets) {
                 if (userKeys.has(mk)) continue;
                 if (!morphSlots.has(mk)) continue;
 
+                // Direct accumulation: if multiple FeatureKeys route to same morph, sum them
                 const prev = desired.get(mk) ?? 0;
-                const add = Math.pow(v, 2.0);
-                desired.set(mk, clamp01(prev + add));
+                desired.set(mk, clamp01(prev + mapped01)); // 1:1, no curve transformation
               }
             }
 
-            const kSmooth = 1 - Math.pow(1 - 0.35, dt * 60);
-
+            // Apply with minimal visual smoothing (THIS IS THE LAST MILE)
             for (const [mk, targetVal] of desired.entries()) {
-              const prev = morphSmooth.get(mk) ?? 0;
-              const next = lerp(prev, clamp01(targetVal), kSmooth);
-              morphSmooth.set(mk, next);
-              if (!userKeys.has(mk)) setMorphByKey(mk, next);
+              if (userKeys.has(mk)) continue;
+              if (!morphSlots.has(mk)) continue;
+              
+              // target = clamp01(mapped) - this is what we want to reach
+              const target = clamp01(targetVal);
+              
+              // Minimal visual smoothing: prevApplied + (target - prevApplied) * SMOOTH
+              // This is NOT fallback - value still follows mapped continuously
+              // No time dependency, no "return to rest"
+              // If mapped goes to 0 → target = 0 → applied goes toward 0 immediately (just a few frames delay)
+              const prevApplied = morphSmooth.get(mk) ?? 0;
+              const applied = prevApplied + (target - prevApplied) * SMOOTH;
+              
+              // Track for next frame
+              morphSmooth.set(mk, applied);
+              
+              // Apply to morph/bone
+              setMorphByKey(mk, clamp01(applied));
             }
 
             // Apply UI sliders (userMorphs) - works in both REST and animations
