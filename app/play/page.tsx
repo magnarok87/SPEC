@@ -4,7 +4,6 @@ import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useSta
 import * as THREE from "three";
 import RendererCanvas from "../../components/RendererCanvas";
 import AudioController, { AudioFeatures, type LightingRawFeatures } from "../../components/AudioController";
-import PerfHud from "../../components/PerfHud";
 import OutfitDropdown from "../../components/OutfitDropdown";
 import SingleSelectDropdown, { type SingleSelectOption } from "../../components/SingleSelectDropdown";
 import { AVATAR_REGISTRY, getDefaultAvatar, loadAvatarRegistry, type AvatarEntry } from "../../lib/avatars/avatarRegistry";
@@ -223,26 +222,54 @@ export default function PlayPage() {
   // Default to MAPPED so waveform preview matches parameter transforms by default
   const [viewMode, setViewMode] = useState<"raw" | "mapped">("mapped");
 
+  // Filmic toggle: makes render more cinematic with tone mapping + overlays
+  const [filmicOn, setFilmicOn] = useState<boolean>(() => {
+    if (typeof window === "undefined") return false;
+    const saved = localStorage.getItem("spec:filmic");
+    return saved === "1";
+  });
+
+  // Update body class for CSS overlays when filmicOn changes
+  useEffect(() => {
+    if (typeof document === "undefined") return;
+    if (filmicOn) {
+      document.body.classList.add("filmic-on");
+    } else {
+      document.body.classList.remove("filmic-on");
+    }
+  }, [filmicOn]);
+
   // routes selected in UI (includes RANDOM/LOOP + explicit morph keys)
   // Still uses FeatureKey for backwards compatibility with RendererCanvas
   const [featureToMorph, setFeatureToMorph] = useState<Partial<Record<FeatureKey, string[]>>>({});
+  
+  // Event-based deselection: emit exact morph keys that were deselected
+  // This is more reliable than diffing in RendererCanvas
+  const [deselectedEventId, setDeselectedEventId] = useState(0);
+  const [deselectedMorphKeys, setDeselectedMorphKeys] = useState<string[]>([]);
+  
+  // Event-based selection: emit exact morph keys that were selected
+  // This ensures unkill only happens on explicit UI selection, not stale routing
+  const [selectedEventId, setSelectedEventId] = useState(0);
+  const [selectedMorphKeysFromEvent, setSelectedMorphKeysFromEvent] = useState<string[]>([]);
 
   // Parameter settings: sensitivity and invert per parameter (React state for UI)
   // Initialize with empty object to avoid hydration mismatch (load from localStorage in useEffect)
-  const [parameterSettings, setParameterSettings] = useState<Partial<Record<ParameterId, { sensitivity: number; invert: boolean; HIG: boolean }>>>({});
+  const [parameterSettings, setParameterSettings] = useState<Partial<Record<ParameterId, { sensitivity: number; invert: boolean; HIG: boolean; art: boolean }>>>({});
 
   // Parameter settings ref for realtime audio loop (always has latest values)
-  const paramSettingsRef = useRef<Partial<Record<ParameterId, { sensitivity: number; invert: boolean; HIG: boolean }>>>({});
+  const paramSettingsRef = useRef<Partial<Record<ParameterId, { sensitivity: number; invert: boolean; HIG: boolean; art: boolean }>>>({});
   
   // Initialize ref with default settings
   useEffect(() => {
-    const settings: Partial<Record<ParameterId, { sensitivity: number; invert: boolean; HIG: boolean }>> = {};
+    const settings: Partial<Record<ParameterId, { sensitivity: number; invert: boolean; HIG: boolean; art: boolean }>> = {};
     for (const paramId of PARAMETER_IDS) {
       const saved = getParameterSettings(paramId);
       settings[paramId] = {
         sensitivity: saved.sensitivity,
         invert: saved.invert,
         HIG: saved.HIG ?? false, // Ensure HIG exists (backwards compatibility)
+        art: saved.art ?? false, // Ensure art exists (backwards compatibility)
       };
     }
     paramSettingsRef.current = settings;
@@ -259,7 +286,7 @@ export default function PlayPage() {
   // Track last lighting update time for dt calculation
   const lastLightingUpdateRef = useRef<number>(0);
   
-  // Refs for PerfHud
+  // Refs for renderer (used for callbacks)
   const rendererRef = useRef<THREE.WebGLRenderer | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   
@@ -270,16 +297,20 @@ export default function PlayPage() {
     // vuIntensity is computed from computeAutoLighting and represents the real-time INTENSITY
     return clamp01(vuIntensity);
   };
+  
+  // Ref to store the freshly computed intensity for HIG (updated in audio loop before mapParametersToFeatures)
+  const currentIntensityRef = useRef<number>(0);
 
   // Load parameter settings from localStorage on mount
   useEffect(() => {
-    const loaded: Partial<Record<ParameterId, { sensitivity: number; invert: boolean; HIG: boolean }>> = {};
+    const loaded: Partial<Record<ParameterId, { sensitivity: number; invert: boolean; HIG: boolean; art: boolean }>> = {};
     for (const paramId of PARAMETER_IDS) {
       const saved = getParameterSettings(paramId);
       loaded[paramId] = {
         sensitivity: saved.sensitivity,
         invert: saved.invert,
         HIG: saved.HIG ?? false, // Ensure HIG exists (backwards compatibility)
+        art: saved.art ?? false, // Ensure art exists (backwards compatibility)
       };
     }
     setParameterSettings(loaded);
@@ -358,6 +389,10 @@ export default function PlayPage() {
   const randomRoutesRef = useRef<Partial<Record<FeatureKey, string[]>>>({});
   const loopRoutesRef = useRef<Partial<Record<FeatureKey, string[]>>>({});
   const loopIndexRef = useRef<Partial<Record<FeatureKey, number>>>({});
+  
+  // Feature triggers (for ART mode) - pulse flag that lives for one frame
+  const [featureTriggers, setFeatureTriggers] = useState<Partial<Record<FeatureKey, boolean>>>({});
+  const featureTriggersRef = useRef<Partial<Record<FeatureKey, boolean>>>({});
 
   useEffect(() => {
     featureToMorphRef.current = featureToMorph ?? {};
@@ -387,6 +422,23 @@ export default function PlayPage() {
     }
     return out;
   }, [featureToMorph, randomRoutes, loopRoutes]);
+
+  // Flat list of all selected morph keys from UI (for deselect detection in RendererCanvas)
+  // Built from actual UI checkbox state (featureToMorph), NOT from effective routing
+  // This ensures deselected morphs are immediately removed, even if they exist in loop/random routing
+  const selectedMorphKeys = useMemo(() => {
+    const keys = new Set<string>();
+    for (const fk of FEATURE_KEYS) {
+      const targets = featureToMorph[fk] ?? [];
+      // Filter out RANDOM_KEY and LOOP_KEY - only include actual morph keys
+      for (const mk of targets) {
+        if (mk !== RANDOM_KEY && mk !== LOOP_KEY) {
+          keys.add(mk);
+        }
+      }
+    }
+    return Array.from(keys);
+  }, [featureToMorph]);
 
   // animations
   const [clipNames, setClipNames] = useState<string[]>([]);
@@ -568,13 +620,14 @@ export default function PlayPage() {
     for (const paramId of PARAMETER_IDS) {
       const saved = settingsMap[paramId];
       uiParamSettings[paramId] = saved 
-        ? { sensitivity: saved.sensitivity, invert: saved.invert, HIG: saved.HIG ?? false }
-        : { sensitivity: 0.5, invert: false, HIG: false };
+        ? { sensitivity: saved.sensitivity, invert: saved.invert, HIG: saved.HIG ?? false, art: saved.art ?? false }
+        : { sensitivity: 0.5, invert: false, HIG: false, art: false };
     }
     
     // Compute all parameters using unified function (single source of truth)
-    // Pass current lighting Intensity for HIG (High Intensity Gate) - computed from KeyLight
-    const currentIntensity = getCurrentIntensityForHIG();
+    // Pass current lighting Intensity for HIG (High Intensity Gate)
+    // CRITICAL: Use ref value (freshly computed in audio loop) instead of state (which may be stale)
+    const currentIntensity = currentIntensityRef.current > 0 ? currentIntensityRef.current : getCurrentIntensityForHIG();
     const computedParams = computeUiParameters(f, uiParamSettings, now, dt, currentIntensity);
     
     // Map parameters back to FeatureKey for backwards compatibility
@@ -748,15 +801,21 @@ export default function PlayPage() {
     const liveLoopRoutes = loopRoutesRef.current ?? {};
     const poolAll = AUDIO_MORPH_OPTIONS_REF.current ?? [];
 
+    // Clear all trigger flags at start of frame (pulse flags live for one frame only)
+    for (const fk of FEATURE_KEYS) {
+      featureTriggersRef.current[fk] = false;
+    }
+    const currentTriggers: Partial<Record<FeatureKey, boolean>> = {};
+
     // ✅ Trigger random/loop on beats/turning-points
     // Use MAPPED values (after parameter processing) instead of RAW
     const mappedFeatures = mapParametersToFeatures(f);
     
+    // First, detect triggers for ALL FeatureKeys that have routing (for ART mode)
+    // This ensures ART gets trigger signals even when LOOP/RANDOM is not active
     for (const fk of FEATURE_KEYS) {
       const sel = liveFeatureToMorph[fk] ?? [];
-      const wantsRandom = sel.includes(RANDOM_KEY);
-      const wantsLoop = sel.includes(LOOP_KEY);
-      if (!wantsRandom && !wantsLoop) continue;
+      if (sel.length === 0) continue; // No routing for this FeatureKey
 
       const v = clamp01((mappedFeatures[fk] as number) ?? 0);
 
@@ -770,10 +829,25 @@ export default function PlayPage() {
       if (now - lastAt < gap) continue;
       lastTrigAtRef.current[fk] = now;
 
+      // Set trigger flag for ART mode (pulse flag that lives for one frame)
+      featureTriggersRef.current[fk] = true;
+      currentTriggers[fk] = true;
+
       if (DEBUG_TRIG) console.log(`[TRIG] ${String(fk)} v=${v.toFixed(3)} sel=${sel.join(",")}`);
+    }
+    
+    // Update state with current triggers (only true ones)
+    setFeatureTriggers(currentTriggers);
+    
+    // Then, handle LOOP/RANDOM routing (uses same trigger signals)
+    for (const fk of FEATURE_KEYS) {
+      const sel = liveFeatureToMorph[fk] ?? [];
+      const wantsRandom = sel.includes(RANDOM_KEY);
+      const wantsLoop = sel.includes(LOOP_KEY);
+      if (!wantsRandom && !wantsLoop) continue;
 
       // RANDOM: pick from full pool (excluding user morphs already excluded)
-      if (wantsRandom && poolAll.length > 0) {
+      if (wantsRandom && poolAll.length > 0 && featureTriggersRef.current[fk] === true) {
         const prevPick = liveRandomRoutes[fk]?.[0];
         const pick = pickRandomFromPool(poolAll, prevPick);
         if (pick) {
@@ -784,7 +858,7 @@ export default function PlayPage() {
       }
 
       // LOOP: loop ONLY through the explicit keys user has chosen (excluding LOOP/RANDOM tags)
-      if (wantsLoop) {
+      if (wantsLoop && featureTriggersRef.current[fk] === true) {
         const pool = sel.filter((x) => x !== LOOP_KEY && x !== RANDOM_KEY);
         if (pool.length > 0) {
           const idx0 = loopIndexRef.current[fk] ?? -1;
@@ -863,7 +937,28 @@ export default function PlayPage() {
       setUiFeatures(f);
       setAvatarFeatures(applyInvertAndGain(f));
       
+      // Compute INTENSITY and MOOD FIRST (needed for HIG gate)
+      let intensity = 0;
+      let mood = 0;
+      if (raw) {
+        try {
+          const dtLighting = Math.max(0.001, Math.min(0.1, (now - (lastVuUpdateRef.current || now)) / 1000));
+          lastVuUpdateRef.current = now;
+          const lighting = computeAutoLighting(raw, now, dtLighting, ai);
+          // Guard against NaN/Infinity
+          intensity = Number.isFinite(lighting.INTENSITY) ? lighting.INTENSITY : 0;
+          mood = Number.isFinite(lighting.MOOD) ? lighting.MOOD : 0;
+          setVuIntensity(intensity);
+          setVuMood(mood);
+        } catch (err) {
+          console.error("[PlayPage] Error computing lighting:", err);
+          setVuIntensity(0);
+          setVuMood(0);
+        }
+      }
+      
       // Compute UI parameters for lighting modulation
+      // CRITICAL: Use freshly computed intensity for HIG gate (not stale state)
       const dt = Math.max(0.001, Math.min(0.1, (now - (lastParameterUpdateTimeRef.current || now)) / 1000));
       lastParameterUpdateTimeRef.current = now;
       const settingsMap = paramSettingsRef.current;
@@ -874,27 +969,35 @@ export default function PlayPage() {
           ? { sensitivity: saved.sensitivity, invert: saved.invert, HIG: saved.HIG ?? false }
           : { sensitivity: 0.5, invert: false, HIG: false };
       }
-      const currentIntensity = getCurrentIntensityForHIG();
-      const computedParams = computeUiParameters(f, uiParamSettings, now, dt, currentIntensity);
-      setComputedParameters(computedParams);
+      // Use freshly computed intensity instead of getCurrentIntensityForHIG() (which reads stale state)
+      // Always use the freshly computed intensity if available, otherwise fallback to state
+      // CRITICAL: Use intensity value directly (even if 0) if it was computed, to ensure HIG gets correct value
+      const currentIntensity = raw ? intensity : getCurrentIntensityForHIG();
       
-      // Compute INTENSITY and MOOD for VU meters (display only, not used for lighting)
-      if (raw) {
-        try {
-          const dtLighting = Math.max(0.001, Math.min(0.1, (now - (lastVuUpdateRef.current || now)) / 1000));
-          lastVuUpdateRef.current = now;
-          const lighting = computeAutoLighting(raw, now, dtLighting, ai);
-          // Guard against NaN/Infinity
-          const intensity = Number.isFinite(lighting.INTENSITY) ? lighting.INTENSITY : 0;
-          const mood = Number.isFinite(lighting.MOOD) ? lighting.MOOD : 0;
-          setVuIntensity(intensity);
-          setVuMood(mood);
-        } catch (err) {
-          console.error("[PlayPage] Error computing lighting:", err);
-          setVuIntensity(0);
-          setVuMood(0);
+      // CRITICAL: Store intensity in ref so mapParametersToFeatures can use it for waveform
+      // This ensures waveform shows correct HIG-gated values
+      currentIntensityRef.current = currentIntensity;
+      
+      // Debug: Log HIG intensity value (DEV only, throttled)
+      if (process.env.NODE_ENV !== 'production') {
+        const hasHIG = Object.values(uiParamSettings).some(s => s?.HIG);
+        if (hasHIG && (window as any).__lastHigDebugLog === undefined || now - (window as any).__lastHigDebugLog > 1000) {
+          console.log(`[HIG DEBUG] currentIntensity=${currentIntensity.toFixed(3)}, raw=${raw}, intensity=${intensity.toFixed(3)}`);
+          (window as any).__lastHigDebugLog = now;
         }
       }
+      
+      const computedParams = computeUiParameters(f, uiParamSettings, now, dt, currentIntensity);
+      
+      // CRITICAL: Add INTENSITY and MOOD to computedParameters so they're available for light routing
+      // These are derived parameters (not in ParameterId type), but needed for lighting modulation
+      const computedParamsWithLighting = {
+        ...computedParams,
+        INTENSITY: intensity,
+        MOOD: mood,
+      } as Record<ParameterId | "INTENSITY" | "MOOD", number>;
+      
+      setComputedParameters(computedParamsWithLighting as Record<ParameterId, number>);
     }
   }, [HISTORY, HIST_FPS, UI_FPS, applyInvertAndGain, isTurningPointTrigger, MIN_GAP_MS, mapParametersToFeatures]);
 
@@ -1067,7 +1170,20 @@ export default function PlayPage() {
 
       // NORMAL MORPH KEY (multi select)
       const curNoRandom = cur.filter((x) => x !== RANDOM_KEY);
-      const next = curNoRandom.includes(target) ? curNoRandom.filter((x) => x !== target) : [...curNoRandom, target];
+      const isCurrentlySelected = curNoRandom.includes(target);
+      const next = isCurrentlySelected ? curNoRandom.filter((x) => x !== target) : [...curNoRandom, target];
+      
+      // Emit deselection event if morph was removed
+      if (isCurrentlySelected && target !== LOOP_KEY && target !== RANDOM_KEY) {
+        setDeselectedMorphKeys([target]);
+        setDeselectedEventId((v) => v + 1);
+      }
+      
+      // Emit selection event if morph was added (explicit UI selection)
+      if (!isCurrentlySelected && target !== LOOP_KEY && target !== RANDOM_KEY) {
+        setSelectedMorphKeysFromEvent([target]);
+        setSelectedEventId((v) => v + 1);
+      }
 
       featureToMorphRef.current = { ...(featureToMorphRef.current ?? {}), [k]: next };
 
@@ -1099,6 +1215,16 @@ export default function PlayPage() {
   };
 
   const clearFeatureTargets = (k: FeatureKey) => {
+    const cur = featureToMorph[k] ?? [];
+    // Filter out LOOP_KEY and RANDOM_KEY (they are mode keys, not morph keys)
+    const morphKeysRemoved = cur.filter((x) => x !== LOOP_KEY && x !== RANDOM_KEY);
+    
+    // Emit deselection event for all removed morph keys
+    if (morphKeysRemoved.length > 0) {
+      setDeselectedMorphKeys(morphKeysRemoved);
+      setDeselectedEventId((v) => v + 1);
+    }
+    
     setFeatureToMorph((prev) => ({ ...prev, [k]: [] }));
     featureToMorphRef.current = { ...(featureToMorphRef.current ?? {}), [k]: [] };
 
@@ -1263,6 +1389,7 @@ export default function PlayPage() {
       selectedAnimation,
       animationSpeed,
       lightConfigs,
+      filmicOn,
     });
   }, [
     avatarFeatures,
@@ -1275,6 +1402,7 @@ export default function PlayPage() {
     selectedAnimation,
     animationSpeed,
     lightConfigs,
+    filmicOn,
   ]);
 
   const selectedAvatar = useMemo(() => {
@@ -1443,16 +1571,6 @@ export default function PlayPage() {
 
   return (
     <div className="appRoot">
-      {/* Performance HUD overlay */}
-      <PerfHud
-        renderer={rendererRef.current}
-        canvas={canvasRef.current}
-        getMode={() => {
-          // Get current mode from selectedAnimation
-          return selectedAnimation === "REST" ? "REST" : (selectedAnimation || null);
-        }}
-      />
-      
       {/* Full-screen 3D canvas */}
       <div className="mainCanvas">
         <RendererCanvas
@@ -1474,6 +1592,11 @@ export default function PlayPage() {
           enableAnimation={true}
           enableAutoRotate={false}
           featureToMorph={effectiveFeatureToMorph}
+          selectedMorphKeys={selectedMorphKeys}
+          deselectedEventId={deselectedEventId}
+          deselectedMorphKeys={deselectedMorphKeys}
+          selectedEventId={selectedEventId}
+          selectedMorphKeysFromEvent={selectedMorphKeysFromEvent}
           featureGain={featureGain}
           morphIntensity={{ tits: titsUI, butt: buttUI, fitness: fitnessUI }}
           disableDefaultRoutingWhenEmpty={true}
@@ -1490,6 +1613,9 @@ export default function PlayPage() {
           lightingMood={vuMood}
           outfitVisibility={outfitVisibility}
           onOutfitOptions={handleOutfitOptions}
+          parameterSettings={parameterSettings}
+          featureTriggers={featureTriggers}
+          filmicOn={filmicOn}
         />
       </div>
 
@@ -1698,7 +1824,33 @@ export default function PlayPage() {
 
               {/* Lighting Section */}
               <div style={{ paddingTop: 16, borderTop: "1px solid var(--ui-border-3)", display: "flex", flexDirection: "column", gap: 10 }}>
-                <div style={{ fontWeight: 700, fontSize: 12, opacity: 0.9, color: "var(--ui-text)" }}>Lighting</div>
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                  <div style={{ fontWeight: 700, fontSize: 12, opacity: 0.9, color: "var(--ui-text)" }}>Lighting</div>
+                  <label
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      gap: 6,
+                      cursor: "pointer",
+                      fontSize: 11,
+                      opacity: 0.85,
+                    }}
+                    title="Filmic: Makes render more cinematic with tone mapping + overlays"
+                  >
+                    <input
+                      type="checkbox"
+                      className="ui-toggle"
+                      checked={filmicOn}
+                      onChange={(e) => {
+                        const newValue = e.target.checked;
+                        setFilmicOn(newValue);
+                        localStorage.setItem("spec:filmic", newValue ? "1" : "0");
+                        // Body class is updated by useEffect hook
+                      }}
+                    />
+                    <span>Filmic</span>
+                  </label>
+                </div>
                 
                 {/* Per-light rows */}
                 {Object.entries(lightConfigs).map(([lightId, config]) => {
@@ -1706,8 +1858,9 @@ export default function PlayPage() {
                   const isAudioMapped = config?.modSource !== "Manual";
                   
                   // Compute slider display value: show live audio value in audio mode, manual value in manual mode
+                  // INTENSITY and MOOD are now in computedParameters (as string keys, not ParameterId)
                   const sliderDisplayValue = isAudioMapped
-                    ? Math.round((computedParameters[config.modSource as ParameterId] || 0) * 100)
+                    ? Math.round(((computedParameters as any)[config.modSource] || 0) * 100)
                     : (config?.baseIntensity ?? 50);
                   
                   return (
@@ -1871,7 +2024,7 @@ export default function PlayPage() {
                   const featureKey = PARAMETER_TO_FEATURE_KEY[paramId];
                   const selected = featureToMorph[featureKey] ?? [];
                   const isOpen = !!open[featureKey];
-                  const settings = parameterSettings[paramId] || { sensitivity: 0.5, invert: false, HIG: false };
+                  const settings = parameterSettings[paramId] || { sensitivity: 0.5, invert: false, HIG: false, art: false };
                   const isEnergy = paramId === "Energy";
                   
                   // Debug: Show HIG status and intensity value (temporary)
@@ -1915,7 +2068,7 @@ export default function PlayPage() {
                               const newSensitivity = Number(e.target.value);
                               setParameterSettings((prev) => ({
                                 ...prev,
-                                [paramId]: { ...(prev[paramId] || { sensitivity: 0.5, invert: false, HIG: false }), sensitivity: newSensitivity },
+                                [paramId]: { ...(prev[paramId] || { sensitivity: 0.5, invert: false, HIG: false, art: false }), sensitivity: newSensitivity },
                               }));
                             }}
                             style={{ 
@@ -1946,7 +2099,7 @@ export default function PlayPage() {
                             onChange={() => {
                               setParameterSettings((prev) => ({
                                 ...prev,
-                                [paramId]: { ...(prev[paramId] || { sensitivity: 0.5, invert: false, HIG: false }), invert: !settings.invert },
+                                [paramId]: { ...(prev[paramId] || { sensitivity: 0.5, invert: false, HIG: false, art: false }), invert: !settings.invert },
                               }));
                             }}
                           />
@@ -1972,11 +2125,37 @@ export default function PlayPage() {
                             onChange={() => {
                               setParameterSettings((prev) => ({
                                 ...prev,
-                                [paramId]: { ...(prev[paramId] || { sensitivity: 0.5, invert: false, HIG: false }), HIG: !(settings.HIG ?? false) },
+                                [paramId]: { ...(prev[paramId] || { sensitivity: 0.5, invert: false, HIG: false, art: false }), HIG: !(settings.HIG ?? false) },
                               }));
                             }}
                           />
                           <span style={{ fontFamily: "monospace", fontSize: 10, opacity: 0.75 }}>hig</span>
+                        </label>
+                        
+                        <label
+                          style={{
+                            display: "flex",
+                            alignItems: "center",
+                            gap: 6,
+                            cursor: "pointer",
+                            userSelect: "none",
+                            opacity: 0.9,
+                            flexShrink: 0,
+                          }}
+                          title="ART: Holds peak value between triggers, alternates polarity"
+                        >
+                          <input
+                            type="checkbox"
+                            className="ui-toggle"
+                            checked={settings.art ?? false}
+                            onChange={() => {
+                              setParameterSettings((prev) => ({
+                                ...prev,
+                                [paramId]: { ...(prev[paramId] || { sensitivity: 0.5, invert: false, HIG: false, art: false }), art: !(settings.art ?? false) },
+                              }));
+                            }}
+                          />
+                          <span style={{ fontFamily: "monospace", fontSize: 10, opacity: 0.75 }}>art</span>
                         </label>
                       </div>
                       

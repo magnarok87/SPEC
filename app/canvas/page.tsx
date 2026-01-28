@@ -17,6 +17,7 @@ type CanvasState = {
   morphIntensity: { tits: number; butt: number; fitness: number };
   selectedAnimation: string;
   animationSpeed: number;
+  filmicOn?: boolean;
 };
 
 const ZERO_FEATURES: AudioFeatures = {
@@ -58,6 +59,7 @@ export default function CanvasOnlyPage() {
     morphIntensity: { tits: 0, butt: 0, fitness: 0 },
     selectedAnimation: "__REST__",
     animationSpeed: 1.0,
+    filmicOn: false,
   });
 
   // Load initial state from localStorage (fallback)
@@ -146,6 +148,7 @@ export default function CanvasOnlyPage() {
         computedParameters={{}}
         lightingIntensity={0}
         lightingMood={0}
+        filmicOn={state.filmicOn ?? false}
       />
     </div>
   );

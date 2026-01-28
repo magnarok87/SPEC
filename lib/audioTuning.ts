@@ -550,18 +550,30 @@ export function computeUiParameters(
     // Get settings (default to sensitivity 0.5, invert false, HIG false)
     const settings = uiParamSettings[paramId] || { sensitivity: 0.5, invert: false, HIG: false };
     
+    // Debug logging for HIG parameters (DEV only, throttled)
+    if (process.env.NODE_ENV !== 'production' && settings.HIG) {
+      const debugKey = `__higDebugEarly_${paramId}`;
+      const lastLog = (window as any)[debugKey];
+      if (!lastLog || nowMs - lastLog > 2000) {
+        console.log(`[HIG EARLY] ${paramId}: rawValue=${rawValue.toFixed(3)}, raw=${raw.toFixed(3)}, mapped=${mapped.toFixed(3)}, lightingIntensity=${lightingIntensity !== undefined ? clamp01(lightingIntensity).toFixed(3) : 'undefined'}`);
+        (window as any)[debugKey] = nowMs;
+      }
+    }
+    
     // Apply HIG (High Intensity Gate) EARLY - before all other processing
     // If HIG is enabled and Intensity < 0.5, mute the parameter completely
     // Use the SAME intensity value that drives the lighting graph
+    let higGateOpen = true; // Track HIG gate state for debugging
     if (settings.HIG && lightingIntensity !== undefined) {
       const intensity = clamp01(lightingIntensity);
-      const gateOpen = intensity >= 0.5;
-      if (!gateOpen) {
+      higGateOpen = intensity >= 0.5;
+      if (!higGateOpen) {
         results[paramId] = 0.0;
         continue; // Skip all other processing for this parameter
       }
       // Gate is open - continue with normal processing
     }
+    // If HIG is disabled OR lightingIntensity is undefined, skip HIG check and continue normally
     
     // For parameters that should match RAW: bypass sensitivity/gate processing, but apply sensitivity gain
     if (BYPASS_MAPPED_PROCESSING.has(paramId)) {
@@ -697,7 +709,19 @@ export function computeUiParameters(
     
     // Apply invert LAST
     const final = settings.invert ? 1.0 - gatedValue : gatedValue;
-    results[paramId] = clamp01(final);
+    const resultValue = clamp01(final);
+    
+    // Debug logging for HIG (DEV only, throttled)
+    if (process.env.NODE_ENV !== 'production' && settings.HIG) {
+      const debugKey = `__higDebug_${paramId}`;
+      const lastLog = (window as any)[debugKey];
+      if (!lastLog || nowMs - lastLog > 2000) {
+        console.log(`[HIG DEBUG] ${paramId}: higGateOpen=${higGateOpen}, gatedValue=${gatedValue.toFixed(3)}, final=${resultValue.toFixed(3)}, intensity=${lightingIntensity !== undefined ? clamp01(lightingIntensity).toFixed(3) : 'undefined'}`);
+        (window as any)[debugKey] = nowMs;
+      }
+    }
+    
+    results[paramId] = resultValue;
   }
   
   return results;

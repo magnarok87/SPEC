@@ -76,6 +76,20 @@ const FEATURE_KEYS: FeatureKey[] = [
   "envelope",
 ];
 
+// Map FeatureKey to ParameterId (for ART mode lookup)
+const FEATURE_KEY_TO_PARAMETER_ID: Partial<Record<FeatureKey, string>> = {
+  rms: "Energy",
+  low: "LOW",
+  mid: "MID",
+  high: "HIGH",
+  onsetLow: "Beat",
+  onsetHigh: "Kick",
+  spread: "Density",
+  zcr: "Noise",
+  flux: "Motion",
+  centroid: "Brightness",
+};
+
 
 const REST_KEY = "__REST__";
 
@@ -99,6 +113,11 @@ type RendererCanvasProps = {
   morphIntensity?: Record<string, number>;
 
   featureToMorph?: Partial<Record<FeatureKey, string[]>>;
+  selectedMorphKeys?: string[]; // Flat list of all currently selected morph keys (for deselect detection)
+  deselectedEventId?: number; // Event ID that increments when morphs are deselected in UI
+  deselectedMorphKeys?: string[]; // Exact morph keys that were deselected (event payload)
+  selectedEventId?: number; // Event ID that increments when morphs are selected in UI
+  selectedMorphKeysFromEvent?: string[]; // Exact morph keys that were selected (event payload)
   featureGain?: Partial<Record<FeatureKey, number>>;
 
   disableDefaultRoutingWhenEmpty?: boolean;
@@ -124,6 +143,15 @@ type RendererCanvasProps = {
   // Wiggle strength (0-100%, replaces enableJiggle toggle)
   wigglePct?: number; // Default: 50 (median)
   onRendererReady?: (renderer: THREE.WebGLRenderer, canvas: HTMLCanvasElement) => void; // Callback when renderer is ready
+  
+  // Parameter settings (for ART mode)
+  parameterSettings?: Partial<Record<string, { sensitivity: number; invert: boolean; HIG: boolean; art: boolean }>>;
+  
+  // Feature triggers (for ART mode) - pulse flags from PlayPage (same as LOOP/RANDOM use)
+  featureTriggers?: Partial<Record<FeatureKey, boolean>>;
+  
+  // Filmic mode: makes render more cinematic with tone mapping + overlays
+  filmicOn?: boolean;
 };
 
 function clamp01(x: number) {
@@ -504,6 +532,11 @@ export default function RendererCanvas({
   enableAutoRotate = false,
   morphIntensity,
   featureToMorph,
+  selectedMorphKeys = [],
+  deselectedEventId = 0,
+  deselectedMorphKeys = [],
+  selectedEventId = 0,
+  selectedMorphKeys: selectedMorphKeysFromEvent = [],
   featureGain,
   disableDefaultRoutingWhenEmpty = false,
 
@@ -522,6 +555,9 @@ export default function RendererCanvas({
   onOutfitOptions,
   wigglePct = 50, // Default: 50% (median)
   onRendererReady,
+  parameterSettings = {},
+  featureTriggers = {},
+  filmicOn = false,
 }: RendererCanvasProps) {
   // CRITICAL: Use modelUrl prop directly (from activeAvatar.modelUrl)
   // This is the model that's currently rendered. When it changes, we start a transition.
@@ -540,6 +576,8 @@ export default function RendererCanvas({
     h: 0,
     err: "",
     last: "",
+    fps: 0,
+    polygons: 0,
   });
   
   // Wiggle strength from prop (0..100)
@@ -649,6 +687,42 @@ const featRef = useRef<AudioFeatures>({
 
   const restFreezeRef = useRef<number>(restFreezeToken);
   restFreezeRef.current = restFreezeToken;
+  
+  // Parameter settings ref (for ART mode)
+  const parameterSettingsRef = useRef<Partial<Record<string, { sensitivity: number; invert: boolean; HIG: boolean; art: boolean }>>>(parameterSettings);
+  parameterSettingsRef.current = parameterSettings;
+  
+  // Feature triggers ref (for ART mode) - uses same trigger signal as LOOP/RANDOM
+  const featureTriggersRef = useRef<Partial<Record<FeatureKey, boolean>>>(featureTriggers);
+  featureTriggersRef.current = featureTriggers;
+
+  // Store removed morphs to reset at end of tick (after all apply)
+  const removedToResetRef = useRef<Set<string>>(new Set());
+  
+  // Previous deselection event ID (for event-based deselection)
+  const prevDeselectedEventIdRef = useRef<number>(0);
+  const prevSelectedEventIdRef = useRef<number>(0);
+  
+  // Previous resolved selected morph keys (for deterministic diff-based deselection)
+  // This uses selectedMorphKeys prop (UI universe) filtered by morphSlots key-space
+  // to avoid alias/namespace mismatches with deselectedMorphKeys payload
+  const prevSelectedResolvedRef = useRef<Set<string>>(new Set());
+  
+  // Deselection override lock: prevents ART/LOOP/RANDOM from re-writing to deselected morphs
+  // Map<morphKey, lockUntilMs> - lock expires after 200ms to allow deselection to "win"
+  const deselectedLockRef = useRef<Map<string, number>>(new Map());
+  
+  // Force-zero set: morphs that must be forced to 0 every frame (until re-selected)
+  // This is a failsafe that writes 0 directly to morphTargetInfluences after all other writes
+  const forceZeroRef = useRef<Set<string>>(new Set());
+  
+  // Killed morphs: morphs that were deselected and must never be written to again
+  // This is a kill-switch that prevents deselected morphs from being re-initialized in any apply-path
+  const killedMorphsRef = useRef<Set<string>>(new Set());
+
+  // Renderer ref for tone mapping/exposure updates
+  const rendererRef = useRef<THREE.WebGLRenderer | null>(null);
+
 
   // Wiggle strength control (0-100%)
   // Initialize ref with prop value immediately (before any effects)
@@ -736,6 +810,24 @@ const featRef = useRef<AudioFeatures>({
     }
   }, [selectedAvatarId, onOutfitOptions]);
 
+  // Update tone mapping/exposure based on filmicOn prop
+  useEffect(() => {
+    const renderer = rendererRef.current;
+    if (!renderer) return;
+    
+    if (filmicOn) {
+      // Filmic mode: ACES Filmic tone mapping with slightly increased exposure
+      renderer.toneMapping = THREE.ACESFilmicToneMapping;
+      renderer.toneMappingExposure = 1.15; // Slight increase for cinematic look
+      renderer.outputColorSpace = THREE.SRGBColorSpace;
+    } else {
+      // Normal mode: ACES Filmic (already default) with standard exposure
+      renderer.toneMapping = THREE.ACESFilmicToneMapping;
+      renderer.toneMappingExposure = 1.0;
+      renderer.outputColorSpace = THREE.SRGBColorSpace;
+    }
+  }, [filmicOn]);
+
   useEffect(() => {
     console.log("[RendererCanvas] useEffect start", { modelUrl, selectedAvatarId });
 
@@ -748,9 +840,9 @@ const featRef = useRef<AudioFeatures>({
     // Load model immediately when modelUrl changes (instant swap, no transitions)
     if (currentModelUrlRef.current !== modelUrl) {
       if (DEV_LOGS) {
-        console.log("[RendererCanvas] Avatar change detected - loading new model immediately");
-        console.log("[RendererCanvas]   OLD model:", currentModelUrlRef.current);
-        console.log("[RendererCanvas]   NEW model:", modelUrl);
+      console.log("[RendererCanvas] Avatar change detected - loading new model immediately");
+      console.log("[RendererCanvas]   OLD model:", currentModelUrlRef.current);
+      console.log("[RendererCanvas]   NEW model:", modelUrl);
       }
       
       // Update ref immediately to prevent duplicate loads
@@ -783,15 +875,19 @@ const featRef = useRef<AudioFeatures>({
     const scene = new THREE.Scene();
     scene.background = new THREE.Color(0x07070a);
 
-    const camera = new THREE.PerspectiveCamera(35, w0 / Math.max(1, h0), 0.1, 200);
+    const camera = new THREE.PerspectiveCamera(28, w0 / Math.max(1, h0), 0.1, 200);
     camera.position.set(0, 1.4, 2.8);
 
     const renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: "high-performance" });
     renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
     renderer.setSize(w0, h0);
     renderer.outputColorSpace = THREE.SRGBColorSpace;
+    // Tone mapping will be set by filmicOn effect
     renderer.toneMapping = THREE.ACESFilmicToneMapping;
     renderer.toneMappingExposure = 1.0;
+    
+    // Store renderer ref for tone mapping/exposure updates
+    rendererRef.current = renderer;
 
     mount.appendChild(renderer.domElement);
     
@@ -972,15 +1068,25 @@ const featRef = useRef<AudioFeatures>({
     
     // Helper: Map audio parameter to computed parameter value (0..1)
     // Uses computed UI parameters (same values shown in UI) for accurate modulation
-    // INTENSITY and MOOD use the same values as VU meters (from computeAutoLighting)
+    // INTENSITY and MOOD are now included in computedParams, but we also check refs as fallback
     const getAudioModValue = (param: AudioParameter, computedParams: Record<string, number>): number => {
       if (param === "Manual") return 1.0;
       
-      // INTENSITY and MOOD use the same values as VU meters (from computeAutoLighting)
+      // INTENSITY and MOOD: prefer computedParams (from page.tsx), fallback to refs
       if (param === "INTENSITY") {
+        const value = computedParams["INTENSITY"];
+        if (value !== undefined) {
+          return clamp01(value);
+        }
+        // Fallback to ref (for backwards compatibility)
         return clamp01(lightingIntensityRef.current);
       }
       if (param === "MOOD") {
+        const value = computedParams["MOOD"];
+        if (value !== undefined) {
+          return clamp01(value);
+        }
+        // Fallback to ref (for backwards compatibility)
         return clamp01(lightingMoodRef.current);
       }
       
@@ -1055,6 +1161,20 @@ const featRef = useRef<AudioFeatures>({
     const morphSlots = new Map<string, MorphSlot[]>();
 
     const morphSmooth = new Map<string, number>();
+    
+    // ART mode state per morphKey
+    type ArtMem = {
+      peak: number;
+      polarity: 1 | -1;
+      prevBase: number;
+      isArtTarget: boolean; // Sticky flag: true if this morphKey is an ART target
+      artOwnerParamId: string | null; // Which parameter enabled ART for this morphKey (for toggle-off detection)
+    };
+    const artMem = new Map<string, ArtMem>();
+    
+    // Health check tracking: track when morphs were last written to/touched (DEV only)
+    const lastWriteAt = new Map<string, number>(); // Map<morphKey, timestamp>
+    const lastTouchAt = new Map<string, number>(); // Map<morphKey, timestamp>
 
     let mixer: THREE.AnimationMixer | null = null;
     let activeAction: THREE.AnimationAction | null = null;
@@ -1195,6 +1315,28 @@ const featRef = useRef<AudioFeatures>({
       restAppliedRef.current = true;
     };
 
+    // Resolver: maps UI key to resolved slot keys (keys that actually exist in morphSlots)
+    // This handles case-insensitive matching and ensures we work in the correct key-space
+    const resolveMorphKeys = (uiKey: string): string[] => {
+      if (!uiKey) return [];
+      
+      // First try exact match (most common case)
+      if (morphSlots.has(uiKey)) {
+        return [uiKey];
+      }
+      
+      // Try case-insensitive match
+      const uiKeyLower = uiKey.toLowerCase();
+      const resolved: string[] = [];
+      for (const slotKey of morphSlots.keys()) {
+        if (slotKey.toLowerCase() === uiKeyLower) {
+          resolved.push(slotKey);
+        }
+      }
+      
+      return resolved;
+    };
+    
     const setMorphByKey = (name: string, value01: number) => {
       const slots = morphSlots.get(name);
       if (!slots || slots.length === 0) return;
@@ -1466,7 +1608,7 @@ const featRef = useRef<AudioFeatures>({
           initialRestSnap = snapshotBones(gltfRoot);
           frozenRestSnap = null;
           lastFreezeToken = restFreezeRef.current;
-          
+
           // Mixer is already null from cleanup above, but ensure it's null
           if (mixer) {
             mixer.stopAllAction();
@@ -1791,26 +1933,67 @@ const featRef = useRef<AudioFeatures>({
     let dtMax = 0;
     let dtMin = Infinity;
 
+    // ============================================================================
+    // DETERMINISTIC "UNSELECTED = 0" PASS: Set all unselected morphs to 0 before render
+    // ============================================================================
+    // CRITICAL: This must run BEFORE renderer.render() to ensure 0 values are
+    // actually rendered. This is the single source of truth: if a morph is not
+    // selected, it must be 0. No kills, no locks, no forceZero - just this rule.
+    // ============================================================================
+    const applyUnselectedMorphReset = (selectedResolvedSet: Set<string>) => {
+      // Get user keys (user sliders are always allowed)
+      const userMorphs = userMorphsRef.current ?? {};
+      const userKeys = new Set(Object.keys(userMorphs));
+      
+      // For every morph slot, if it's not selected, set it to 0
+      for (const slotKey of morphSlots.keys()) {
+        // Skip user sliders (they are always allowed)
+        if (userKeys.has(slotKey)) continue;
+        
+        // If not selected, set to 0 deterministically
+        if (!selectedResolvedSet.has(slotKey)) {
+          // Remove state that could hold values
+          artMem.delete(slotKey);
+          morphSmooth.delete(slotKey);
+          
+          // Set to 0 directly
+          setMorphByKey(slotKey, 0);
+          
+          if (process.env.NODE_ENV !== 'production' && DEV_LOGS) {
+            console.log('[UNSELECTED RESET] Setting unselected morph to 0:', slotKey);
+          }
+        }
+      }
+    };
+
     const animate = () => {
       try {
-        const dt = clock.getDelta();
-        controls?.update();
+      const dt = clock.getDelta();
+      controls?.update();
         
-        // FPS/dt logging (every ~120 frames)
+        // FPS/dt logging and stats update
         fpsFrameCount++;
         const now = performance.now();
         const elapsed = now - fpsLastTime;
-        if (elapsed >= 2000 && DEV_LOGS) { // Every ~2 seconds, only if debug enabled
-          const avgFPS = (fpsFrameCount / elapsed) * 1000;
-          const avgDt = dtSum / fpsFrameCount;
-          console.log('[FPS Debug] Performance (every ~2s):', {
-            avgFPS: avgFPS.toFixed(1),
-            avgDt: avgDt.toFixed(4),
-            minDt: dtMin.toFixed(4),
-            maxDt: dtMax.toFixed(4),
-            frameCount: fpsFrameCount,
-            hasSpikes: dtMax > 0.05, // >50ms is a spike
-          });
+        
+        // Update FPS and polygon count in dbg state (every second)
+        if (elapsed >= 1000) {
+          const avgFPS = Math.round((fpsFrameCount / elapsed) * 1000);
+          const polygonCount = renderer.info.render.triangles || 0;
+          setDbg((d) => ({ ...d, fps: avgFPS, polygons: polygonCount }));
+          
+          if (DEV_LOGS) { // Every ~2 seconds, only if debug enabled
+            const avgDt = dtSum / fpsFrameCount;
+            console.log('[FPS Debug] Performance (every ~2s):', {
+              avgFPS: avgFPS.toFixed(1),
+              avgDt: avgDt.toFixed(4),
+              minDt: dtMin.toFixed(4),
+              maxDt: dtMax.toFixed(4),
+              frameCount: fpsFrameCount,
+              hasSpikes: dtMax > 0.05, // >50ms is a spike
+            });
+          }
+          
           fpsFrameCount = 0;
           fpsSum = 0;
           dtSum = 0;
@@ -1997,18 +2180,225 @@ const featRef = useRef<AudioFeatures>({
           // - Audio parameters work in REST
           // - UI sliders (tits/butt/fitness) work in REST
           // - All morph parameters are controllable regardless of animation state
+
+      // -------- AUDIO -> MORPHS (RAW) --------
+      const f = featRef.current;
+
+      const map = featureToMorphRef.current ?? {};
+      const hasAnyRoute = FEATURE_KEYS.some((k) => (map[k]?.length ?? 0) > 0);
+
+      const routing: Partial<Record<FeatureKey, string[]>> =
+        hasAnyRoute ? map : disableDefaultRef.current ? {} : map;
+
+      const userMorphs = userMorphsRef.current ?? {};
+      const userKeys = new Set(Object.keys(userMorphs));
+
+          // ============================================================================
+          // EVENT-BASED DESELECT RESET (diff-based, morphSlots key-space)
+          // ============================================================================
+          // Handle deselection events from UI using deterministic diff of selectedMorphKeys
+          // This avoids alias/namespace mismatches: deselectedMorphKeys payload may not match
+          // morphSlots/artMem key-space, so we diff selectedMorphKeys (UI universe) instead
+          // ============================================================================
           
-          // -------- AUDIO -> MORPHS (RAW) --------
-          const f = featRef.current;
-
-          const map = featureToMorphRef.current ?? {};
-          const hasAnyRoute = FEATURE_KEYS.some((k) => (map[k]?.length ?? 0) > 0);
-
-          const routing: Partial<Record<FeatureKey, string[]>> =
-            hasAnyRoute ? map : disableDefaultRef.current ? {} : map;
-
-          const userMorphs = userMorphsRef.current ?? {};
-          const userKeys = new Set(Object.keys(userMorphs));
+          // ============================================================================
+          // SELECTED GATE: Build selectedResolvedSet (source of truth, one per frame)
+          // ============================================================================
+          // This is the single source of truth: only morphs in this set can receive
+          // input from routing/ART. Unselected morphs are deterministically set to 0.
+          // ============================================================================
+          const selectedResolvedSet = new Set<string>();
+          for (const uiKey of (selectedMorphKeys ?? [])) {
+            if (userKeys.has(uiKey)) continue; // Skip user sliders
+            
+            // Resolve UI key to actual slot keys
+            const resolved = resolveMorphKeys(uiKey);
+            for (const resolvedKey of resolved) {
+              if (morphSlots.has(resolvedKey)) {
+                selectedResolvedSet.add(resolvedKey);
+              }
+            }
+          }
+          
+          // FAIL-OPEN: If selectedResolvedSet is empty, disable Selected Gate to restore baseline
+          // This prevents system from dying when resolver returns empty set (key-space mismatch)
+          const selectedGateEnabled = selectedResolvedSet.size > 0;
+          if (!selectedGateEnabled && selectedMorphKeys && selectedMorphKeys.length > 0) {
+            // Log warning once per session (throttled)
+            if (process.env.NODE_ENV !== 'production' && DEV_LOGS) {
+              const warningKey = '__selectedGateWarningLogged';
+              if (!(window as any)[warningKey]) {
+                console.warn('[SELECTED GATE] Disabled because resolved set is empty (resolver mismatch).', {
+                  selectedMorphKeys,
+                  selectedMorphKeysLength: selectedMorphKeys.length,
+                  selectedResolvedSetSize: selectedResolvedSet.size,
+                  morphSlotsKeys: Array.from(morphSlots.keys()).slice(0, 10), // First 10 for debugging
+                });
+                (window as any)[warningKey] = true;
+              }
+            }
+          }
+          
+          // ============================================================================
+          // ART WRITE GUARD: Helper to check if morph is selected (fail-open)
+          // ============================================================================
+          // This helper is used ONLY in ART write-path to prevent ART from writing to
+          // unselected morphs. It always fails open (returns true) if resolver/prop is empty.
+          // ============================================================================
+          const isSelectedResolved = (mk: string): boolean => {
+            // Fail-open: If selectedMorphKeys is not provided or empty, allow all
+            if (!selectedMorphKeys || selectedMorphKeys.length === 0) {
+              return true;
+            }
+            
+            // Fail-open: If selectedGateEnabled is false (resolved set was empty), allow all
+            if (!selectedGateEnabled) {
+              return true;
+            }
+            
+            // Check if mk is in resolved set
+            return selectedResolvedSet.has(mk);
+          };
+          
+          // Get current time (used for debug logging)
+          const now = performance.now();
+          
+          // ============================================================================
+          // EVENT-BASED DESELECT RESET (diff-based, morphSlots key-space)
+          // ============================================================================
+          // Handle deselection events from UI using deterministic diff of selectedMorphKeys
+          // This avoids alias/namespace mismatches: deselectedMorphKeys payload may not match
+          // morphSlots/artMem key-space, so we diff selectedMorphKeys (UI universe) instead
+          // ============================================================================
+          
+          // Diff: find morphs that were removed (in prev but not in current)
+          const removedResolved = new Set<string>();
+          for (const mk of prevSelectedResolvedRef.current) {
+            if (!selectedResolvedSet.has(mk)) {
+              removedResolved.add(mk);
+            }
+          }
+          
+          // CRITICAL: Deselect is now deterministic and NOT gated on deselectedEventId
+          // This ensures deselection works even if event ID is not updated correctly (e.g., in ART mode)
+          // Process deselection immediately whenever removedResolved.size > 0 (diff-based detection)
+          if (removedResolved.size > 0) {
+            // Process deselection: reset morph keys from diff (morphSlots key-space)
+            for (const mk of removedResolved) {
+              // Double-check: should already be filtered, but be safe
+              if (!morphSlots.has(mk)) continue;
+              
+              // CRITICAL: Hard-kill ART for deselected morph
+              // Delete all ART state (isArtTarget, peak, polarity, etc.) to prevent ART from holding value
+              artMem.delete(mk);
+              
+              // Remove from smoothing state immediately
+              morphSmooth.delete(mk);
+              
+              // Hard reset via morphSlots (ground truth) - reset immediately
+              const slots = morphSlots.get(mk);
+              if (slots) {
+                for (const slot of slots) {
+                  if (slot.mesh.morphTargetInfluences) {
+                    slot.mesh.morphTargetInfluences[slot.index] = 0;
+                  }
+                }
+              }
+              setMorphByKey(mk, 0);
+            }
+            
+            // If morphs were removed, force apply (mark dirty) to ensure reset happens this frame
+            if (removedResolved.size > 0) {
+              restDirtyRef.current = true;
+            }
+          }
+          
+          // CRITICAL: Update resolved selected set for next frame AFTER processing
+          // This ensures diff works correctly and prevents re-processing the same removals
+          prevSelectedResolvedRef.current = new Set(selectedResolvedSet);
+          
+          // ============================================================================
+          // SELECT EVENT HANDLER: Re-enable morphs on explicit UI selection + RESELECT RESET
+          // ============================================================================
+          const selectEventIdChanged = selectedEventId !== prevSelectedEventIdRef.current;
+          if (selectEventIdChanged && selectedMorphKeysFromEvent.length > 0) {
+            // Process selection event: re-enable exact morph keys that were selected
+            // CRITICAL: Resolve UI keys to actual slot keys (handles case-insensitive matching)
+            for (const uiKey of selectedMorphKeysFromEvent) {
+              if (userKeys.has(uiKey)) continue; // User sliders are always exempt
+              
+              // Resolve UI key to actual slot keys
+              const resolved = resolveMorphKeys(uiKey);
+              for (const resolvedKey of resolved) {
+                if (!morphSlots.has(resolvedKey)) continue;
+                
+                // ============================================================================
+                // RESELECT RESET: Clear all per-key state for newly selected morph
+                // ============================================================================
+                // This ensures newly selected morphs start from a fresh, correct state
+                // and cannot get stuck in "dead state" (stale refs, locks, uninitialized caches)
+                
+                // Clear ART state (remove any stale leftovers)
+                artMem.delete(resolvedKey);
+                
+                // Clear smoothing state (will be re-initialized on first write)
+                morphSmooth.delete(resolvedKey);
+                
+                // Clear any locks/killed/forceZero remnants (if they exist)
+                killedMorphsRef.current.delete(resolvedKey);
+                forceZeroRef.current.delete(resolvedKey);
+                deselectedLockRef.current.delete(resolvedKey);
+                removedToResetRef.current.delete(resolvedKey);
+                
+                // Re-bind check: verify slot is valid (mesh + index in range)
+                const slots = morphSlots.get(resolvedKey);
+                if (slots && slots.length > 0) {
+                  for (const slot of slots) {
+                    // Verify mesh and index are valid
+                    if (!slot.mesh || !slot.mesh.morphTargetInfluences) {
+                      if (process.env.NODE_ENV !== 'production' && DEV_LOGS) {
+                        console.warn('[RESELECT RESET] Invalid slot binding for:', resolvedKey, 'mesh missing or influences missing');
+                      }
+                      continue;
+                    }
+                    if (slot.index < 0 || slot.index >= (slot.mesh.morphTargetInfluences.length || 0)) {
+                      if (process.env.NODE_ENV !== 'production' && DEV_LOGS) {
+                        console.warn('[RESELECT RESET] Invalid slot index for:', resolvedKey, 'index:', slot.index, 'max:', slot.mesh.morphTargetInfluences.length);
+                      }
+                      continue;
+                    }
+                    
+                    // Seed morphSmooth with current influence (if valid)
+                    const currentInfluence = slot.mesh.morphTargetInfluences[slot.index] ?? 0;
+                    if (Number.isFinite(currentInfluence)) {
+                      morphSmooth.set(resolvedKey, currentInfluence);
+                    } else {
+                      // If current influence is invalid, start from 0
+                      morphSmooth.set(resolvedKey, 0);
+                      setMorphByKey(resolvedKey, 0);
+                    }
+                    
+                    // Reset health check tracking
+                    lastWriteAt.set(resolvedKey, now);
+                    lastTouchAt.set(resolvedKey, now);
+                  }
+                } else {
+                  // No slots found - this shouldn't happen if morphSlots.has() passed
+                  if (process.env.NODE_ENV !== 'production' && DEV_LOGS) {
+                    console.warn('[RESELECT RESET] No slots found for:', resolvedKey);
+                  }
+                }
+              }
+            }
+            
+            // Update event ID ref
+            prevSelectedEventIdRef.current = selectedEventId;
+            
+            // If morphs were selected, force apply (mark dirty) to ensure selection takes effect
+            if (selectedMorphKeysFromEvent.length > 0) {
+              restDirtyRef.current = true;
+            }
+          }
 
           // Check if REST mode needs to recalculate (dirty flag)
           if (mode === REST_KEY && !restDirtyRef.current) {
@@ -2026,6 +2416,7 @@ const featRef = useRef<AudioFeatures>({
             }
             
             // Skip apply if nothing changed
+            // NOTE: Selection changes are already handled above and will set restDirtyRef
             if (!userMorphsChanged && !audioChanged) {
               // Skip to render - no need to recalculate
             } else {
@@ -2041,58 +2432,334 @@ const featRef = useRef<AudioFeatures>({
             // No fallback, no peak/hold, no state, no time/trigger-based logic
             
             const SMOOTH = 0.15; // Minimal visual smoothing (0.1-0.2 max), just to dampen frame noise
-            
-            const desired = new Map<string, number>();
-            for (const k of morphSmooth.keys()) desired.set(k, 0);
 
-            for (const fk of FEATURE_KEYS) {
-              const targets = routing[fk];
-              if (!targets || targets.length === 0) continue;
+      const desired = new Map<string, number>();
+            // Track which morphKeys actually got input from routing this frame
+            const touched = new Set<string>();
+            
+            // Map from morphKey to trigger (for ART mode) - uses external trigger signal from PlayPage
+            // This ensures ART uses the same trigger as LOOP/RANDOM
+            const desiredTrigger = new Map<string, boolean>();
+
+      for (const fk of FEATURE_KEYS) {
+        const targets = routing[fk];
+        if (!targets || targets.length === 0) continue;
 
               // mapped = clamp01(raw * gain) - this is the final mapped value from audio pipeline
               const mappedRaw = (f[fk] as number) * getGain(fk);
               const mapped01 = clamp01(Number.isFinite(mappedRaw) ? mappedRaw : 0);
+              
+              // Use external trigger signal from PlayPage (same as LOOP/RANDOM uses)
+              const fkTrigger = featureTriggersRef.current[fk] === true;
+              
               if (mapped01 <= 0) continue;
 
-              for (const mk of targets) {
-                if (userKeys.has(mk)) continue;
-                if (!morphSlots.has(mk)) continue;
-
-                // Direct accumulation: if multiple FeatureKeys route to same morph, sum them
-                const prev = desired.get(mk) ?? 0;
-                desired.set(mk, clamp01(prev + mapped01)); // 1:1, no curve transformation
+        for (const uiKey of targets) {
+          if (userKeys.has(uiKey)) continue;
+          
+          // CRITICAL: Resolve UI key to actual slot keys (handles case-insensitive matching)
+          const resolvedKeys = resolveMorphKeys(uiKey);
+          if (resolvedKeys.length === 0) continue; // Skip if no matching slots found
+          
+          // Process each resolved key (usually 1:1, but can be 1→N)
+          for (const resolvedKey of resolvedKeys) {
+            // SELECTED GATE: Only process morphs that are selected in UI (fail-open if gate disabled)
+            // This is the core rule: unselected morphs never get input from routing/ART
+            if (selectedGateEnabled && !selectedResolvedSet.has(resolvedKey)) {
+              if (process.env.NODE_ENV !== 'production' && DEV_LOGS) {
+                console.log('[SELECTED GATE] Skipping unselected morph:', resolvedKey, 'from routing:', fk);
               }
+              continue;
+            }
+
+            // Mark this resolvedKey as touched (got input from routing this frame)
+            touched.add(resolvedKey);
+            
+            // Update health check tracking
+            lastTouchAt.set(resolvedKey, now);
+
+            // Direct accumulation: if multiple FeatureKeys route to same morph, sum them
+            const prev = desired.get(resolvedKey) ?? 0;
+            desired.set(resolvedKey, clamp01(prev + mapped01)); // 1:1, no curve transformation
+            
+            // Inherit fkTrigger for this resolvedKey (if any FeatureKey triggers, morphKey inherits it)
+            if (fkTrigger) {
+              desiredTrigger.set(resolvedKey, true);
+            }
+          }
+        }
             }
 
             // Apply with minimal visual smoothing (THIS IS THE LAST MILE)
-            for (const [mk, targetVal] of desired.entries()) {
+            // ART mode: holds peak value between triggers, alternates polarity
+            // Process all morphKeys that were touched, plus ART-targets that weren't touched (for hold)
+            // REVERTED: Don't filter allMorphKeys to only selected - process all touched + ART-targets
+            const allMorphKeys = new Set<string>();
+            for (const mk of touched) {
+              // SELECTED GATE: Only process morphs that are selected (fail-open if gate disabled)
+              if (selectedGateEnabled && !selectedResolvedSet.has(mk)) continue;
+              allMorphKeys.add(mk);
+            }
+            // Also include ART-targets that weren't touched (so they can hold their value)
+            for (const [mk, artState] of artMem.entries()) {
+              if (artState.isArtTarget) {
+                // SELECTED GATE: Only process morphs that are selected (fail-open if gate disabled)
+                if (selectedGateEnabled && !selectedResolvedSet.has(mk)) continue;
+                allMorphKeys.add(mk);
+              }
+            }
+            
+            for (const mk of allMorphKeys) {
               if (userKeys.has(mk)) continue;
-              if (!morphSlots.has(mk)) continue;
+              if (!morphSlots.has(mk)) continue; // Skip if not in mesh
               
-              // target = clamp01(mapped) - this is what we want to reach
-              const target = clamp01(targetVal);
+              // SELECTED GATE: Only process morphs that are selected (fail-open if gate disabled)
+              if (selectedGateEnabled && !selectedResolvedSet.has(mk)) continue;
               
-              // Minimal visual smoothing: prevApplied + (target - prevApplied) * SMOOTH
-              // This is NOT fallback - value still follows mapped continuously
-              // No time dependency, no "return to rest"
-              // If mapped goes to 0 → target = 0 → applied goes toward 0 immediately (just a few frames delay)
+              const isTouched = touched.has(mk);
+              
+              // Base value = the same value01 that drives the morph (after gain/clamp)
+              // If not touched, base = 0 (but ART-targets will override this)
+              const base = isTouched ? clamp01(desired.get(mk) ?? 0) : 0;
+              
+              let targetToSmooth: number;
+              
+              // Get or create ART state
+              // SELECTED GATE: Only process morphs that are selected (already gated above)
+              
+              let artState = artMem.get(mk);
+              if (!artState) {
+                artState = { peak: 0, polarity: 1, prevBase: 0, isArtTarget: false, artOwnerParamId: null };
+                artMem.set(mk, artState);
+              }
+              
+              // Determine if ART is enabled for this morphKey
+              let artEnabledNowForMk = false;
+              let artOwnerParamId: string | null = null;
+              
+              if (isTouched) {
+                // When touched: check routing to find which parameter drives this resolvedKey
+                // CRITICAL: Check if any UI key in routing resolves to this resolvedKey
+                for (const fk of FEATURE_KEYS) {
+                  const targets = routing[fk];
+                  if (!targets) continue;
+                  
+                  // Check if any UI key in targets resolves to this resolvedKey
+                  let matches = false;
+                  for (const uiKey of targets) {
+                    const resolved = resolveMorphKeys(uiKey);
+                    if (resolved.includes(mk)) {
+                      matches = true;
+                      break;
+                    }
+                  }
+                  if (!matches) continue;
+                  
+                  const paramId = FEATURE_KEY_TO_PARAMETER_ID[fk];
+                  if (paramId && parameterSettingsRef.current[paramId]?.art) {
+                    artEnabledNowForMk = true;
+                    artOwnerParamId = paramId;
+                    break;
+                  }
+                }
+                
+              } else {
+                // When not touched: use sticky membership (don't recalculate from routing)
+                // Check if ART is still enabled for the stored owner parameter
+                if (artState.isArtTarget && artState.artOwnerParamId) {
+                  const ownerSettings = parameterSettingsRef.current[artState.artOwnerParamId];
+                  artEnabledNowForMk = ownerSettings?.art === true;
+                } else {
+                  artEnabledNowForMk = false;
+                }
+              }
+              
+              // Edge detect: ART was enabled but is now disabled in settings - reset state immediately
+              // Only reset when we can prove ART is actually off (not just because mk wasn't touched)
+              if (artState.isArtTarget && !artEnabledNowForMk) {
+                // Verify ART is actually off in settings (not just routing context)
+                if (artState.artOwnerParamId) {
+                  const ownerSettings = parameterSettingsRef.current[artState.artOwnerParamId];
+                  if (!ownerSettings || !ownerSettings.art) {
+                    // ART was turned off in settings - reset state immediately
+                    artState.isArtTarget = false;
+                    artState.peak = 0;
+                    artState.polarity = 1;
+                    artState.prevBase = 0;
+                    artState.artOwnerParamId = null;
+                  }
+                } else {
+                  // No owner paramId stored, but isArtTarget is true - reset to be safe
+                  artState.isArtTarget = false;
+                  artState.peak = 0;
+                  artState.polarity = 1;
+                  artState.prevBase = 0;
+                }
+              }
+              
+              // Mark as ART-target if touched and ART is enabled (sticky flag)
+              // Store owner paramId when mk becomes ART-target
+              if (isTouched && artEnabledNowForMk) {
+                artState.isArtTarget = true;
+                if (artOwnerParamId) {
+                  artState.artOwnerParamId = artOwnerParamId;
+                }
+              }
+              
+              // ============================================================================
+              // ART WRITE GUARD: Block ART from writing to unselected morphs
+              // ============================================================================
+              // CRITICAL: Block ART write if morph is not selected (fail-open if gate disabled)
+              if (!isSelectedResolved(mk)) {
+                // ART tried to write to unselected morph - block and reset
+                artMem.delete(mk);
+                morphSmooth.delete(mk);
+                setMorphByKey(mk, 0);
+                
+                if (process.env.NODE_ENV !== 'production' && DEV_LOGS) {
+                  console.log('[ART] blocked write to unselected mk:', mk);
+                }
+                continue;
+              }
+              
+              // If this morphKey is an ART-target AND ART is currently enabled, use ART logic
+              // Critical: "hold when not touched" only applies when ART is actually active
+              if (artState.isArtTarget && artEnabledNowForMk) {
+                // ART mode: hold peak, alternate polarity on trigger
+                if (isTouched) {
+                  // Update peak (highest base value since last trigger)
+                  artState.peak = Math.max(artState.peak, base);
+                  
+                  // Use external trigger signal from PlayPage (same as LOOP/RANDOM uses)
+                  // This ensures ART uses the exact same trigger as LOOP/RANDOM
+                  const mkTrigger = desiredTrigger.get(mk) === true;
+                  
+                  if (mkTrigger) {
+                    // Flip polarity on trigger
+                    artState.polarity = (artState.polarity === 1 ? -1 : 1) as 1 | -1;
+                    // Reset peak to 0 for next interval (don't use base which might be spike/clamped/1.0)
+                    artState.peak = 0;
+                  }
+                  
+                  // Update prevBase for next frame
+                  artState.prevBase = base;
+                }
+                // If not touched: keep existing peak and polarity (hold behavior)
+                
+                // Calculate artTarget based on polarity
+                // Positive: artTarget = peak, Negative: artTarget = 0
+                targetToSmooth = artState.polarity === 1 ? artState.peak : 0;
+              } else {
+                // Normal mode: use base value directly
+                // (ART is either not enabled, or was just turned off and state was reset above)
+                targetToSmooth = base;
+              }
+              
+              // Apply same smoothing as before (unchanged)
+              const target = clamp01(targetToSmooth);
+              
+              // SELECTED GATE: Only process morphs that are selected (already gated above)
+              
               const prevApplied = morphSmooth.get(mk) ?? 0;
               const applied = prevApplied + (target - prevApplied) * SMOOTH;
               
               // Track for next frame
               morphSmooth.set(mk, applied);
               
+              // Update health check tracking
+              lastWriteAt.set(mk, now);
+              
+              // DEBUG: Log ART writes (top 5 per frame, throttled)
+              if (process.env.NODE_ENV !== 'production' && DEV_LOGS) {
+                if (!(window as any).__artDebugFrameCount) {
+                  (window as any).__artDebugFrameCount = 0;
+                  (window as any).__artDebugWrites = [];
+                }
+                (window as any).__artDebugFrameCount++;
+                if ((window as any).__artDebugFrameCount % 60 === 0) {
+                  const writes = (window as any).__artDebugWrites.slice(0, 5);
+                  console.log('[ART DEBUG] Top 5 writes:', writes);
+                  (window as any).__artDebugWrites = [];
+                } else {
+                  const slots = morphSlots.get(mk);
+                  if (slots && slots.length > 0) {
+                    const slot = slots[0];
+                    (window as any).__artDebugWrites.push({
+                      resolvedKey: mk,
+                      meshName: slot.mesh.name || 'unnamed',
+                      index: slot.index,
+                      value: clamp01(applied)
+                    });
+                  }
+                }
+              }
+              
               // Apply to morph/bone
               setMorphByKey(mk, clamp01(applied));
             }
 
+            // ============================================================================
+            // DECAY PASS: Always fall back to 0 for morphs not in desired this frame
+            // ============================================================================
+            // This prevents "freeze" when morphs are deactivated or LOOP hops quickly
+            // Morphs that don't get contributions this frame will decay towards 0
+            // ============================================================================
+            for (const mk of morphSmooth.keys()) {
+              // Skip user sliders (they are always exempt)
+              if (userKeys.has(mk)) continue;
+              
+              // SELECTED GATE: Only decay morphs that are selected (fail-open if gate disabled)
+              if (selectedGateEnabled && !selectedResolvedSet.has(mk)) continue;
+              
+              // Skip if not in mesh
+              if (!morphSlots.has(mk)) continue;
+              
+              // Skip if morph is in desired this frame (it's being actively driven)
+              if (desired.has(mk)) continue;
+              
+              // SELECTED GATE: Only process morphs that are selected (fail-open if gate disabled)
+              const isUnselected = selectedGateEnabled && !selectedResolvedSet.has(mk);
+              
+              // Skip if morph is an ART-target that's holding (ART handles its own decay)
+              // BUT: unselected morphs must always decay, even if they were ART-targets
+              if (!isUnselected) {
+                const artState = artMem.get(mk);
+                if (artState?.isArtTarget) continue;
+              }
+              
+              // Decay towards 0 using same smoothing constant as normal mode
+              const current = morphSmooth.get(mk) ?? 0;
+              const decayed = current + (0 - current) * SMOOTH;
+              
+              // If value is very small, set to 0 and delete to avoid accumulation
+              if (Math.abs(decayed) < 0.0005) {
+                morphSmooth.delete(mk);
+                // Update health check tracking (even when deleting)
+                lastWriteAt.set(mk, now);
+                setMorphByKey(mk, 0);
+              } else {
+                // Update smooth state and write to mesh
+                morphSmooth.set(mk, decayed);
+                setMorphByKey(mk, clamp01(decayed));
+              }
+            }
+
             // Apply UI sliders (userMorphs) - works in both REST and animations
             // CRITICAL: This must run AFTER audio→morph mapping so userMorphs can override audio
-            for (const [name, val] of Object.entries(userMorphs)) {
-              if (!morphSlots.has(name)) continue;
-              setMorphByKey(name, clamp01(val));
-            }
-            
+            // BUT: Deselected/killed morphs must NEVER be written by sliders - deselection wins
+      for (const [name, val] of Object.entries(userMorphs)) {
+        if (!morphSlots.has(name)) continue;
+        
+        // SELECTED GATE: User sliders can only control selected morphs
+        // (Unselected morphs are reset to 0 before render)
+        // Note: userKeys are already exempt from selectedResolvedSet, so this is just for clarity
+        
+        setMorphByKey(name, clamp01(val));
+        
+        // Update health check tracking
+        lastWriteAt.set(name, now);
+      }
+
             // Mark clean after apply (REST mode only)
             if (mode === REST_KEY) {
               restDirtyRef.current = false;
@@ -2101,6 +2768,7 @@ const featRef = useRef<AudioFeatures>({
             }
           }
           
+          // ============================================================================
           // Debug: Log REST apply (throttled, dev-only)
           if (process.env.NODE_ENV !== 'production' && mode === REST_KEY) {
             // Use a simple frame counter (increment each frame, reset at 60)
@@ -2214,10 +2882,10 @@ const featRef = useRef<AudioFeatures>({
               
               // Top light: update position (position logic is separate from intensity)
               if (lightId === "Top") {
-                const cameraForward = new THREE.Vector3();
-                camera.getWorldDirection(cameraForward);
+      const cameraForward = new THREE.Vector3();
+      camera.getWorldDirection(cameraForward);
                 const topPos = getTopLightPosition(smoothed, { x: cameraForward.x, y: cameraForward.y, z: cameraForward.z });
-                top.position.set(topPos[0], topPos[1], topPos[2]);
+      top.position.set(topPos[0], topPos[1], topPos[2]);
               }
               
               // Keep light color white (no color/saturation/hue changes)
@@ -2328,20 +2996,147 @@ const featRef = useRef<AudioFeatures>({
             }
           }
           
+          // Apply unselected morph reset BEFORE render (deterministic: unselected = 0)
+          // FAIL-OPEN: Only run if Selected Gate is enabled (selectedResolvedSet is not empty)
+          if (selectedGateEnabled) {
+            applyUnselectedMorphReset(selectedResolvedSet);
+          }
+          
+          // ============================================================================
+          // HEALTH CHECK: Detect morphs that are selected but not reacting (DEV only)
+          // ============================================================================
+          // NOTE: This runs after apply, so desired/touched are from previous frame
+          // We track lastWriteAt/lastTouchAt to detect when morphs stop reacting
+          if (process.env.NODE_ENV !== 'production' && DEV_LOGS) {
+            const HEALTH_CHECK_THRESHOLD_MS = 2000; // 2 seconds
+            const AUDIO_THRESHOLD = 0.1; // Minimum audio level to expect reaction
+            
+            // Check if audio is active (any feature above threshold)
+            const f = featRef.current;
+            const hasActiveAudio = Math.max(
+              f.rms || 0,
+              f.low || 0,
+              f.mid || 0,
+              f.high || 0
+            ) > AUDIO_THRESHOLD;
+            
+            if (hasActiveAudio && selectedResolvedSet.size > 0) {
+              // Check each selected morph for health
+              for (const mk of selectedResolvedSet) {
+                const lastWrite = lastWriteAt.get(mk) ?? 0;
+                const lastTouch = lastTouchAt.get(mk) ?? 0;
+                const timeSinceWrite = now - lastWrite;
+                const timeSinceTouch = now - lastTouch;
+                
+                // If morph hasn't been written to in 2+ seconds but audio is active
+                if (timeSinceWrite > HEALTH_CHECK_THRESHOLD_MS) {
+                  // Gather health check data
+                  const slots = morphSlots.get(mk);
+                  const slotInfo = slots?.map(s => {
+                    const inf = s.mesh.morphTargetInfluences;
+                    const currentInfluence = (inf && inf[s.index] !== undefined) ? inf[s.index] : null;
+                    const isValidIndex = inf && s.index >= 0 && s.index < inf.length;
+                    return {
+                      meshName: s.mesh.name || 'unnamed',
+                      meshUuid: s.mesh.uuid.substring(0, 8),
+                      index: s.index,
+                      isValidIndex,
+                      currentInfluence,
+                      influencesLength: inf?.length ?? 0,
+                    };
+                  }) || [];
+                  
+                  const inArtMem = artMem.has(mk);
+                  const inMorphSmooth = morphSmooth.has(mk);
+                  const artState = artMem.get(mk);
+                  const smoothValue = morphSmooth.get(mk);
+                  
+                  // Check if it was skipped by guards
+                  const wasSkippedByGate = selectedGateEnabled && !selectedResolvedSet.has(mk);
+                  const isKilled = killedMorphsRef.current.has(mk);
+                  const isForceZero = forceZeroRef.current.has(mk);
+                  const isLocked = deselectedLockRef.current.has(mk);
+                  
+                  // Log health check (throttled to once per morph per 10 seconds)
+                  const healthCheckKey = `__healthCheck_${mk}`;
+                  const lastHealthCheck = (window as any)[healthCheckKey] ?? 0;
+                  if (now - lastHealthCheck > 10000) {
+                    console.warn('[HEALTH CHECK] Morph not reacting:', {
+                      morphKey: mk,
+                      isSelected: true,
+                      existsInMorphSlots: morphSlots.has(mk),
+                      slotInfo,
+                      inArtMem,
+                      inMorphSmooth,
+                      artState: artState ? {
+                        isArtTarget: artState.isArtTarget,
+                        peak: artState.peak,
+                        polarity: artState.polarity,
+                      } : null,
+                      smoothValue,
+                      timeSinceWrite: Math.round(timeSinceWrite),
+                      timeSinceTouch: Math.round(timeSinceTouch),
+                      wasSkippedByGate,
+                      isKilled,
+                      isForceZero,
+                      isLocked,
+                      currentInfluence: slotInfo[0]?.currentInfluence ?? null,
+                    });
+                    (window as any)[healthCheckKey] = now;
+                  }
+                }
+              }
+            }
+          }
+          
           // CRITICAL: Always render (for both REST and animations)
-          renderer.render(scene, camera);
+      renderer.render(scene, camera);
         } // End of if (mixer && gltfRoot) - update pipeline
       } // End of if (gltfRoot) - animation handling
       
       // CRITICAL: Always render, even if conditions above aren't met
       // This prevents white/pink canvas when model isn't loaded yet
       if (!gltfRoot || !mixer || !activeAction || !animOnRef.current) {
+        // Build selectedResolvedSet for unselected reset (even when model not loaded)
+        const selectedResolvedSetForReset = new Set<string>();
+        const userMorphsForReset = userMorphsRef.current ?? {};
+        const userKeysForReset = new Set(Object.keys(userMorphsForReset));
+        for (const uiKey of (selectedMorphKeys ?? [])) {
+          if (userKeysForReset.has(uiKey)) continue;
+          const resolved = resolveMorphKeys(uiKey);
+          for (const resolvedKey of resolved) {
+            if (morphSlots.has(resolvedKey)) {
+              selectedResolvedSetForReset.add(resolvedKey);
+            }
+          }
+        }
+        // FAIL-OPEN: Only apply reset if Selected Gate is enabled
+        if (selectedResolvedSetForReset.size > 0) {
+          applyUnselectedMorphReset(selectedResolvedSetForReset);
+        }
         renderer.render(scene, camera);
       }
     } catch (error) {
         // Never let animate loop crash - always continue rendering
         console.error("[RendererCanvas] Error in animate loop:", error);
         try {
+          // Build selectedResolvedSet for unselected reset (even in error case)
+          const selectedResolvedSetForReset = new Set<string>();
+          const userMorphsForReset = userMorphsRef.current ?? {};
+          const userKeysForReset = new Set(Object.keys(userMorphsForReset));
+          for (const uiKey of (selectedMorphKeys ?? [])) {
+            if (userKeysForReset.has(uiKey)) continue;
+            const resolved = resolveMorphKeys(uiKey);
+            for (const resolvedKey of resolved) {
+              if (morphSlots.has(resolvedKey)) {
+                selectedResolvedSetForReset.add(resolvedKey);
+              }
+            }
+          }
+          // FAIL-OPEN: Only apply reset if Selected Gate is enabled
+          if (selectedResolvedSetForReset.size > 0) {
+            applyUnselectedMorphReset(selectedResolvedSetForReset);
+          }
           renderer.render(scene, camera);
         } catch (renderError) {
           console.error("[RendererCanvas] Error in renderer.render():", renderError);
@@ -2366,32 +3161,32 @@ const featRef = useRef<AudioFeatures>({
 
     window.addEventListener("resize", onResize);
 
-      return () => {
-        cancelAnimationFrame(rafId);
-        window.removeEventListener("resize", onResize);
-        controls?.dispose();
+    return () => {
+      cancelAnimationFrame(rafId);
+      window.removeEventListener("resize", onResize);
+      controls?.dispose();
         
         // Cleanup render state sync
         renderStatePublisher?.destroy();
         renderStateSubscriber?.destroy();
 
-        if (mixer) {
-          mixer.stopAllAction();
-          mixer = null;
-          activeAction = null;
-        }
+      if (mixer) {
+        mixer.stopAllAction();
+        mixer = null;
+        activeAction = null;
+      }
 
-        if (gltfRoot) {
-          characterGroup.remove(gltfRoot);
-          disposeObject(gltfRoot);
-          gltfRoot = null;
-        }
+      if (gltfRoot) {
+        characterGroup.remove(gltfRoot);
+        disposeObject(gltfRoot);
+        gltfRoot = null;
+      }
 
-        scene.remove(characterGroup);
+      scene.remove(characterGroup);
 
-        renderer.dispose();
-        renderer.domElement.remove();
-      };
+      renderer.dispose();
+      renderer.domElement.remove();
+    };
   }, [enableOrbitControls, isCanvasOnly, logMorphTargets, modelUrl, selectedAvatarId, targetHeight, selectedAnimation]);
 
   return (
@@ -2430,6 +3225,10 @@ const featRef = useRef<AudioFeatures>({
         </div>
         <div style={{ opacity: 0.75, marginTop: 6, wordBreak: "break-all" }}>url: {dbg.url}</div>
         <div style={{ opacity: 0.6, marginTop: 6 }}>last: {dbg.last}</div>
+        <div style={{ opacity: 0.75, marginTop: 6, display: "flex", justifyContent: "space-between", gap: 12 }}>
+          <span>FPS: {dbg.fps}</span>
+          <span>POLYGON: {dbg.polygons.toLocaleString()}</span>
+        </div>
         {dbg.phase === "ERROR" && dbg.err ? (
           <div style={{ opacity: 0.95, marginTop: 8, color: "rgba(255,78,66,1)" }}>err: {dbg.err}</div>
         ) : null}

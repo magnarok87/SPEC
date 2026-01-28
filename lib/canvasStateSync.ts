@@ -31,6 +31,7 @@ type CanvasState = {
   selectedAnimation: string;
   animationSpeed: number;
   lightConfigs: LightConfigs;
+  filmicOn?: boolean;
 };
 
 let channel: BroadcastChannel | null = null;

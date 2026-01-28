@@ -18,6 +18,7 @@ export interface ParameterSettings {
   sensitivity: number; // 0.0 to 1.0, default 0.5
   invert: boolean;
   HIG: boolean; // High Intensity Gate: mutes parameter when Intensity < 0.5
+  art: boolean; // Art mode: holds peak value between triggers, alternates polarity
 }
 
 export interface ParameterSettingsMap {
@@ -63,11 +64,12 @@ export function getParameterSettings(
   const savedSettings = saved[paramId];
   
   if (savedSettings && typeof savedSettings.sensitivity === "number" && typeof savedSettings.invert === "boolean") {
-    // Ensure HIG exists (for backwards compatibility)
+    // Ensure HIG and art exist (for backwards compatibility)
     return {
       sensitivity: savedSettings.sensitivity,
       invert: savedSettings.invert,
       HIG: savedSettings.HIG ?? false,
+      art: savedSettings.art ?? false,
     };
   }
   
@@ -75,6 +77,7 @@ export function getParameterSettings(
     sensitivity: DEFAULT_SENSITIVITY,
     invert: false,
     HIG: false,
+    art: false,
   };
 }
 
