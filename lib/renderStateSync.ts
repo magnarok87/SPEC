@@ -12,6 +12,7 @@ import type { CameraState } from "./cameraSync";
 export type RenderState = {
   camera: CameraState;
   lights: Record<string, number>; // { [lightId]: finalIntensity01 }
+  mixerTime?: number; // Animation mixer time – canvas-only uses this instead of local dt
   timestamp: number;
 };
 
@@ -39,18 +40,21 @@ export class RenderStatePublisher {
   private controls: OrbitControls | null;
   private lights: Map<string, THREE.Light>;
   private getCameraState: () => CameraState;
+  private getMixerTime: (() => number) | null;
   private onControlsChange: (() => void) | null = null;
 
   constructor(
     camera: THREE.PerspectiveCamera | THREE.OrthographicCamera,
     controls: OrbitControls | null,
     lights: Map<string, THREE.Light>,
-    getCameraState: () => CameraState
+    getCameraState: () => CameraState,
+    getMixerTime?: () => number
   ) {
     this.camera = camera;
     this.controls = controls;
     this.lights = lights;
     this.getCameraState = getCameraState;
+    this.getMixerTime = getMixerTime ?? null;
     this.senderId = `editor_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`;
 
     try {
@@ -115,11 +119,16 @@ export class RenderStatePublisher {
       console.log(`[SYNC] send lights: ${keys.length}, ${preview}`);
     }
 
-    return {
+    const state: RenderState = {
       camera: cameraState,
       lights,
       timestamp: performance.now(),
     };
+    if (this.getMixerTime) {
+      const t = this.getMixerTime();
+      if (typeof t === "number") state.mixerTime = t;
+    }
+    return state;
   }
 
   /**
@@ -203,18 +212,21 @@ export class RenderStateSubscriber {
   private controls: OrbitControls | null;
   private lights: Map<string, THREE.Light>;
   private applyCameraState: (state: CameraState) => void;
+  private onMixerTime: ((t: number) => void) | null;
   private onMessage: ((event: MessageEvent) => void) | null = null;
 
   constructor(
     camera: THREE.PerspectiveCamera | THREE.OrthographicCamera,
     controls: OrbitControls | null,
     lights: Map<string, THREE.Light>,
-    applyCameraState: (state: CameraState) => void
+    applyCameraState: (state: CameraState) => void,
+    onMixerTime?: (t: number) => void
   ) {
     this.camera = camera;
     this.controls = controls;
     this.lights = lights;
     this.applyCameraState = applyCameraState;
+    this.onMixerTime = onMixerTime ?? null;
     this.senderId = `canvas_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`;
 
     try {
@@ -264,6 +276,11 @@ export class RenderStateSubscriber {
         });
       }
       console.log(`[SYNC] scene lights:`, sceneLights);
+    }
+
+    // Apply mixer time (canvas-only uses main's animation time – no local driver)
+    if (typeof state.mixerTime === "number" && this.onMixerTime) {
+      this.onMixerTime(state.mixerTime);
     }
 
     // Apply light intensities (direct assignment, no computation)

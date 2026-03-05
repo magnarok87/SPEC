@@ -9,8 +9,24 @@ const CANVAS_STATE_CHANNEL = "canvas-state-sync";
 
 import type { LightConfigs } from "./lightStorage";
 
-type CanvasState = {
+export type CanvasState = {
+  activeCam?: "cam1" | "cam2" | "cam3";
   avatarFeatures: {
+    rms: number;
+    low: number;
+    mid: number;
+    high: number;
+    centroid: number;
+    spread: number;
+    flux: number;
+    onset: number;
+    onsetLow: number;
+    onsetHigh: number;
+    zcr: number;
+    envelope: number;
+  };
+  /** Same shape as avatarFeatures; main uses uiFeatures for morph/lighting. Canvas must use this. */
+  audioFeatures?: {
     rms: number;
     low: number;
     mid: number;
@@ -27,11 +43,18 @@ type CanvasState = {
   activeAvatarId: string;
   selectedAvatarId: string;
   featureToMorph: Partial<Record<string, string[]>>;
-  morphIntensity: { tits: number; butt: number; fitness: number };
+  morphIntensity: Record<string, number>;
+  selectedMorphKeys?: string[];
   selectedAnimation: string;
   animationSpeed: number;
+  restFreezeToken?: number;
   lightConfigs: LightConfigs;
-  filmicOn?: boolean;
+  computedParameters?: Record<string, number>;
+  lightingIntensity?: number;
+  lightingMood?: number;
+  wireframeEnabled?: boolean;
+  outfitVisibility: Record<string, boolean>;
+  wigglePct?: number;
 };
 
 let channel: BroadcastChannel | null = null;
@@ -68,15 +91,17 @@ export function broadcastCanvasState(state: CanvasState) {
   }
 }
 
-export function openCanvasOnlyWindow() {
+/** Opens canvas-only window as a normal window (not fullscreen). */
+export function openCanvasOnlyWindow(): Window | null {
   const width = 1280;
   const height = 720;
   const left = window.screen.width / 2 - width / 2;
   const top = window.screen.height / 2 - height / 2;
 
-  window.open(
-    "/canvas",
+  return window.open(
+    "/canvas?stream=1",
     "canvas-only",
     `width=${width},height=${height},left=${left},top=${top},menubar=no,toolbar=no,location=no,status=no,resizable=yes`
   );
 }
+

@@ -66,9 +66,9 @@ export function getAvatarById(id: string): AvatarEntry | undefined {
 }
 
 export function getDefaultAvatar(): AvatarEntry {
-  // Return first discovered model, or fallback to a default entry if none found
+  // Return first discovered model, or fallback to an existing model if none found
   const list = getAvatarList();
   if (list.length > 0) return list[0];
-  // Fallback (should not happen in normal operation)
-  return { id: "default", label: "Default", modelUrl: "/models/default.glb" };
+  // Fallback når API ikke har returnert modeller – bruk en modell som finnes (ikke default.glb)
+  return { id: "female", label: "Female", modelUrl: "/models/Female.glb" };
 }

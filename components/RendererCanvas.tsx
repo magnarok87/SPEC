@@ -5,6 +5,9 @@ import * as THREE from "three";
 import { GLTFLoader } from "three/addons/loaders/GLTFLoader.js";
 import type { GLTF } from "three/addons/loaders/GLTFLoader.js";
 import { OrbitControls } from "three/addons/controls/OrbitControls.js";
+import { EffectComposer } from "three/addons/postprocessing/EffectComposer.js";
+import { RenderPass } from "three/addons/postprocessing/RenderPass.js";
+import { UnrealBloomPass } from "three/addons/postprocessing/UnrealBloomPass.js";
 import { createWiggleController, type WiggleController } from "@/lib/Wiggle";
 
 // Debug logging gate: only log when explicitly enabled via localStorage
@@ -48,6 +51,8 @@ if (typeof window !== "undefined") {
 }
 import type { AudioFeatures } from "./AudioController";
 import { getAvatarById, getDefaultAvatar, AVATAR_REGISTRY } from "../lib/avatars/avatarRegistry";
+import { getProfile } from "../lib/avatars/profileRegistry";
+import type { AvatarProfile } from "../lib/avatars/types";
 import { 
   LIGHT_POSITIONS, 
   getTopLightPosition
@@ -98,6 +103,9 @@ type RendererCanvasProps = {
   selectedAvatarId?: string; // Avatar ID selected by user (triggers transition with 2s delay)
   onAvatarSwapComplete?: (avatarId: string) => void; // Called after swap phase when new model is loaded
   onAvatarLoadError?: (avatarId: string, error: Error | unknown) => void; // Called when model loading fails (404/error)
+  onAvatarLoadStart?: () => void; // Called when avatar load begins (for loading bar)
+  onAvatarLoadProgress?: (progress: number) => void; // 0..1, for loading bar
+  onAvatarLoadComplete?: () => void; // Called when avatar load finishes (for loading bar)
   enableOrbitControls?: boolean;
   isCanvasOnly?: boolean; // If true, this is the canvas-only window (camera synced from editor)
   logMorphTargets?: boolean;
@@ -143,15 +151,31 @@ type RendererCanvasProps = {
   // Wiggle strength (0-100%, replaces enableJiggle toggle)
   wigglePct?: number; // Default: 50 (median)
   onRendererReady?: (renderer: THREE.WebGLRenderer, canvas: HTMLCanvasElement) => void; // Callback when renderer is ready
-  
+  /** Called each frame after render – use to stream pixels to canvas-only window (one source of truth) */
+  onAfterRender?: () => void;
+  /** When provided and current is an open window, use continuous render (setInterval when hidden) for Syphon/canvas-only output */
+  canvasOnlyWindowRef?: React.MutableRefObject<Window | null>;
+  /** When true, use setInterval for render loop (e.g. main window in fullscreen canvas-only view for Syphon – avoids second-window throttling) */
+  forceContinuousRender?: boolean;
+  /** When set (e.g. [1920,1080] for popup UI mode), render at this size for stream capture so clean output is full HD */
+  streamOutputSize?: [number, number];
+
   // Parameter settings (for ART mode)
   parameterSettings?: Partial<Record<string, { sensitivity: number; invert: boolean; HIG: boolean; art: boolean }>>;
   
   // Feature triggers (for ART mode) - pulse flags from PlayPage (same as LOOP/RANDOM use)
   featureTriggers?: Partial<Record<FeatureKey, boolean>>;
+  /** When provided, used instead of featureTriggers prop to avoid re-renders (PlayPage updates ref every frame) */
+  featureTriggersRef?: React.MutableRefObject<Partial<Record<FeatureKey, boolean>> | undefined>;
   
-  // Filmic mode: makes render more cinematic with tone mapping + overlays
-  filmicOn?: boolean;
+  /** When true, shows wireframe overlay on top of avatar (overlay only, avatar materials unchanged) */
+  wireframeEnabled?: boolean;
+  /** Rotation speed 0..1: 0 = off, 1 = 1 revolution per second (360° in 1s). Delta-time based. */
+  rotationSpeed?: number;
+  /** Camera preset: cam1=total, cam2=halvnær, cam3=nært forfra */
+  activeCam?: "cam1" | "cam2" | "cam3";
+  /** Increments on preset click; when it changes, camera resets to preset (allows free orbit after) */
+  presetClickToken?: number;
 };
 
 function clamp01(x: number) {
@@ -228,6 +252,7 @@ const GENERIC_NAME_RE =
   /^(mesh|skinnedmesh|object|group|model|node|scene|root|armature|rig|body|character|avatar|untitled|default|cube|sphere)$/i;
 
 const DEBUG_OUTFIT_DISCOVERY = process.env.NEXT_PUBLIC_DEBUG_OUTFITS === "1";
+const DEBUG_LOAD_DETERMINISM = typeof window !== "undefined" && localStorage.getItem("spec:debugLoad") === "1";
 
 type OutfitSceneSummary = {
   meshCount: number;
@@ -517,11 +542,100 @@ function applySnapshot(map: Map<THREE.Bone, BoneSnapshot>) {
   });
 }
 
+function getEyePupilMorphSlot(root: THREE.Object3D): { mesh: THREE.Mesh; index: number } | null {
+  let out: { mesh: THREE.Mesh; index: number } | null = null;
+  root.traverse((o) => {
+    if (out) return;
+    const anyO = o as any;
+    if (!anyO.isMesh && !anyO.isSkinnedMesh) return;
+    const mesh = o as THREE.Mesh;
+    const dict = (mesh as any).morphTargetDictionary;
+    if (!dict || dict["EYE_Pupil"] === undefined) return;
+    out = { mesh, index: dict["EYE_Pupil"] };
+  });
+  return out;
+}
+
+function getEyeRMaterial(root: THREE.Object3D): (THREE.MeshStandardMaterial & { emissive: THREE.Color; emissiveIntensity?: number }) | null {
+  let out: (THREE.MeshStandardMaterial & { emissive: THREE.Color; emissiveIntensity?: number }) | null = null;
+  root.traverse((o) => {
+    if (out) return;
+    const anyO = o as any;
+    if (!anyO.isMesh && !anyO.isSkinnedMesh) return;
+    const mesh = o as THREE.Mesh;
+    const matAny = (mesh as any).material;
+    const mats = Array.isArray(matAny) ? matAny : matAny ? [matAny] : [];
+    for (const m of mats) {
+      if (m && (m as any).name === "EYE_R" && (m as any).emissive) {
+        out = m as THREE.MeshStandardMaterial & { emissive: THREE.Color; emissiveIntensity?: number };
+        return;
+      }
+    }
+  });
+  return out;
+}
+
+let eyeGlowTSmoothed = 0;
+const EYE_GLOW_SMOOTH_ALPHA = 0.18;
+const PUPIL_MAX = 1.8;
+
+let glowSmoothed = 0;
+const GLOW_ATTACK = 18;
+const GLOW_RELEASE = 8;
+function smoothGlow(target: number, dt: number): number {
+  const speed = target > glowSmoothed ? GLOW_ATTACK : GLOW_RELEASE;
+  const a = 1 - Math.exp(-speed * dt);
+  glowSmoothed = glowSmoothed + a * (target - glowSmoothed);
+  return Math.max(0, Math.min(1, glowSmoothed));
+}
+
+function updateEyePupilGlow(root: THREE.Object3D | null, bloomPass?: { strength: number }, dt = 1 / 60): void {
+  if (!root) {
+    const g = smoothGlow(0, dt);
+    if (bloomPass) bloomPass.strength = g <= 0.02 ? 0 : g * 1.8;
+    return;
+  }
+  const slot = getEyePupilMorphSlot(root);
+  if (!slot || !slot.mesh.morphTargetInfluences) {
+    const g = smoothGlow(0, dt);
+    if (bloomPass) bloomPass.strength = g <= 0.02 ? 0 : g * 1.8;
+    return;
+  }
+  const raw = slot.mesh.morphTargetInfluences[slot.index] ?? 0;
+  const v = Math.max(0, Math.min(1, raw / PUPIL_MAX));
+  const mat = getEyeRMaterial(root);
+  if (!mat) {
+    if (bloomPass) bloomPass.strength = 0;
+    return;
+  }
+  const tTarget = v;
+  eyeGlowTSmoothed = Math.max(0, Math.min(1, eyeGlowTSmoothed + (tTarget - eyeGlowTSmoothed) * EYE_GLOW_SMOOTH_ALPHA));
+  const e = eyeGlowTSmoothed;
+  const i = Math.max(0, Math.min(1, e / 0.5));
+  const g = smoothGlow(e, dt);
+  if (g <= 0.02) {
+    mat.emissive.setRGB(0, 0, 0);
+    (mat as any).emissiveIntensity = 0;
+    if (bloomPass) bloomPass.strength = 0;
+    return;
+  }
+  (mat as any).toneMapped = false;
+  mat.emissive.setRGB(i, i * 0.25, 0);
+  (mat as any).emissiveIntensity = i * 1.0;
+  if (bloomPass) {
+    bloomPass.strength = g * 1.8;
+    (bloomPass as { strength: number; radius?: number }).radius = 0.25 + g * (0.9 - 0.25);
+  }
+}
+
 export default function RendererCanvas({
-  modelUrl = "/models/girl.glb",
+  modelUrl = "/models/Female.glb",
   selectedAvatarId,
   onAvatarSwapComplete,
   onAvatarLoadError,
+  onAvatarLoadStart,
+  onAvatarLoadProgress,
+  onAvatarLoadComplete,
   enableOrbitControls = true,
   isCanvasOnly = false,
   logMorphTargets = true,
@@ -555,9 +669,17 @@ export default function RendererCanvas({
   onOutfitOptions,
   wigglePct = 50, // Default: 50% (median)
   onRendererReady,
+  onAfterRender,
+  canvasOnlyWindowRef,
+  forceContinuousRender = false,
+  streamOutputSize,
   parameterSettings = {},
   featureTriggers = {},
-  filmicOn = false,
+  featureTriggersRef: featureTriggersRefFromParent,
+  wireframeEnabled = false,
+  rotationSpeed = 0,
+  activeCam = "cam1",
+  presetClickToken = 0,
 }: RendererCanvasProps) {
   // CRITICAL: Use modelUrl prop directly (from activeAvatar.modelUrl)
   // This is the model that's currently rendered. When it changes, we start a transition.
@@ -607,8 +729,23 @@ export default function RendererCanvas({
   const onAvatarLoadErrorRef = useRef<((avatarId: string, error: Error | unknown) => void) | undefined>(onAvatarLoadError);
   onAvatarLoadErrorRef.current = onAvatarLoadError;
 
+  const onAvatarLoadStartRef = useRef<(() => void) | undefined>(onAvatarLoadStart);
+  onAvatarLoadStartRef.current = onAvatarLoadStart;
+  const onAvatarLoadProgressRef = useRef<((progress: number) => void) | undefined>(onAvatarLoadProgress);
+  onAvatarLoadProgressRef.current = onAvatarLoadProgress;
+  const onAvatarLoadCompleteRef = useRef<(() => void) | undefined>(onAvatarLoadComplete);
+  onAvatarLoadCompleteRef.current = onAvatarLoadComplete;
+
   const onOutfitOptionsRef = useRef<RendererCanvasProps["onOutfitOptions"]>(onOutfitOptions);
   onOutfitOptionsRef.current = onOutfitOptions;
+
+  const onAfterRenderRef = useRef<RendererCanvasProps["onAfterRender"]>(onAfterRender);
+  onAfterRenderRef.current = onAfterRender;
+
+  const forceContinuousRenderRef = useRef(forceContinuousRender);
+  forceContinuousRenderRef.current = forceContinuousRender;
+
+  const currentProfileRef = useRef<AvatarProfile | null>(null);
 
   const outfitVisibilityRef = useRef<Record<string, boolean>>({});
   outfitVisibilityRef.current = outfitVisibility ?? {};
@@ -647,11 +784,18 @@ const featRef = useRef<AudioFeatures>({
   const autoRotRef = useRef(enableAutoRotate);
   autoRotRef.current = enableAutoRotate;
 
+  const rotationSpeedRef = useRef(rotationSpeed);
+  rotationSpeedRef.current = rotationSpeed;
+
   const userMorphsRef = useRef<Record<string, number>>({});
   userMorphsRef.current = morphIntensity ?? {};
 
   const featureToMorphRef = useRef<RendererCanvasProps["featureToMorph"]>({});
   featureToMorphRef.current = featureToMorph ?? {};
+
+  // CRITICAL: Ref so animate() always uses latest selected morph keys (avoids stale closure)
+  const selectedMorphKeysRef = useRef<string[]>([]);
+  selectedMorphKeysRef.current = selectedMorphKeys ?? [];
 
   const featureGainRef = useRef<RendererCanvasProps["featureGain"]>({});
   featureGainRef.current = featureGain ?? {};
@@ -687,14 +831,34 @@ const featRef = useRef<AudioFeatures>({
 
   const restFreezeRef = useRef<number>(restFreezeToken);
   restFreezeRef.current = restFreezeToken;
+
+  const activeCamRef = useRef<"cam1" | "cam2" | "cam3">(activeCam);
+  activeCamRef.current = activeCam;
+  /** Set when we finish lerping to a preset; only lerp again when user clicks a preset (presetClickToken) */
+  const lastPresetReachedRef = useRef<"cam1" | "cam2" | "cam3" | null>(null);
+  /** When user switches preset, we save current state to this preset key (in next animate frame) */
+  const presetToSaveRef = useRef<"cam1" | "cam2" | "cam3" | null>(null);
+  /** Per-preset saved camera state (position, target, fov); null = use default preset. Reset on page reload. */
+  const savedCameraStateRef = useRef<Record<"cam1" | "cam2" | "cam3", { position: { x: number; y: number; z: number }; target: { x: number; y: number; z: number }; fov: number } | null>>({
+    cam1: null,
+    cam2: null,
+    cam3: null,
+  });
+  const presetClickTokenRef = useRef<number>(presetClickToken);
+  if (presetClickTokenRef.current !== presetClickToken) {
+    presetClickTokenRef.current = presetClickToken;
+    presetToSaveRef.current = lastPresetReachedRef.current;
+    lastPresetReachedRef.current = null;
+  }
   
   // Parameter settings ref (for ART mode)
   const parameterSettingsRef = useRef<Partial<Record<string, { sensitivity: number; invert: boolean; HIG: boolean; art: boolean }>>>(parameterSettings);
   parameterSettingsRef.current = parameterSettings;
   
-  // Feature triggers ref (for ART mode) - uses same trigger signal as LOOP/RANDOM
-  const featureTriggersRef = useRef<Partial<Record<FeatureKey, boolean>>>(featureTriggers);
-  featureTriggersRef.current = featureTriggers;
+  // Feature triggers: use parent ref when provided (avoids re-renders); otherwise sync from prop
+  const internalFeatureTriggersRef = useRef<Partial<Record<FeatureKey, boolean>>>(featureTriggers);
+  const featureTriggersRef = featureTriggersRefFromParent ?? internalFeatureTriggersRef;
+  if (!featureTriggersRefFromParent) internalFeatureTriggersRef.current = featureTriggers;
 
   // Store removed morphs to reset at end of tick (after all apply)
   const removedToResetRef = useRef<Set<string>>(new Set());
@@ -782,10 +946,21 @@ const featRef = useRef<AudioFeatures>({
 
   // Track current model URL (what's actually rendered)
   const currentModelUrlRef = useRef<string | undefined>(undefined);
+  const loadIdRef = useRef(0);
   const currentAnimationRef = useRef<string | undefined>(selectedAnimation);
   
-  // Store gltfRoot ref for bone lookup
+  // Store gltfRoot ref for bone lookup and wireframe toggle
   const gltfRootForBoneLookupRef = useRef<THREE.Object3D | null>(null);
+  const sceneRef = useRef<THREE.Scene | null>(null);
+  // Wireframe overlay only (no material changes to avatar)
+  const sharedWireOverlayMatRef = useRef<THREE.MeshBasicMaterial | null>(null);
+  const wireframeEnabledRef = useRef(wireframeEnabled);
+  wireframeEnabledRef.current = wireframeEnabled;
+  const WIREFRAME_FADE_DURATION_MS = 2000;
+  const wireframeTargetRef = useRef<number>(wireframeEnabled ? 0.8 : 0);
+  const wireframeOpacityRef = useRef<number>(wireframeEnabled ? 0.8 : 0);
+  const wireframeFadeStartRef = useRef<number>(performance.now());
+  wireframeTargetRef.current = wireframeEnabled ? 0.8 : 0;
 
   // NOTE: applyTargetsRef removed - now using applyBoneLRef and applyBoneRRef directly
   
@@ -810,26 +985,40 @@ const featRef = useRef<AudioFeatures>({
     }
   }, [selectedAvatarId, onOutfitOptions]);
 
-  // Update tone mapping/exposure based on filmicOn prop
+  // Wireframe toggle: set fade target + start time (animate loop drives opacity)
   useEffect(() => {
-    const renderer = rendererRef.current;
-    if (!renderer) return;
-    
-    if (filmicOn) {
-      // Filmic mode: ACES Filmic tone mapping with slightly increased exposure
-      renderer.toneMapping = THREE.ACESFilmicToneMapping;
-      renderer.toneMappingExposure = 1.15; // Slight increase for cinematic look
-      renderer.outputColorSpace = THREE.SRGBColorSpace;
-    } else {
-      // Normal mode: ACES Filmic (already default) with standard exposure
-      renderer.toneMapping = THREE.ACESFilmicToneMapping;
-      renderer.toneMappingExposure = 1.0;
-      renderer.outputColorSpace = THREE.SRGBColorSpace;
+    wireframeTargetRef.current = wireframeEnabled ? 0.8 : 0;
+    wireframeFadeStartRef.current = performance.now();
+    const scene = sceneRef.current;
+    if (scene) {
+      scene.traverse((obj) => {
+        const anyObj = obj as any;
+        if (!anyObj.isLight) return;
+        const light = obj as THREE.Light;
+        if (wireframeEnabled) {
+          if ((light.userData as any).__originalIntensity === undefined) {
+            (light.userData as any).__originalIntensity = light.intensity;
+          }
+          light.intensity = 0;
+        } else {
+          if ((light.userData as any).__originalIntensity !== undefined) {
+            light.intensity = (light.userData as any).__originalIntensity;
+          }
+        }
+      });
     }
-  }, [filmicOn]);
+  }, [wireframeEnabled]);
+
+  // Dispose wireframe overlay material on unmount
+  useEffect(() => {
+    return () => {
+      sharedWireOverlayMatRef.current?.dispose();
+      sharedWireOverlayMatRef.current = null;
+    };
+  }, []);
 
   useEffect(() => {
-    console.log("[RendererCanvas] useEffect start", { modelUrl, selectedAvatarId });
+    if (DEV_LOGS) console.log("[RendererCanvas] useEffect start", { modelUrl, selectedAvatarId });
 
     // Initialize on first mount
     const isFirstMount = currentModelUrlRef.current === undefined;
@@ -861,18 +1050,19 @@ const featRef = useRef<AudioFeatures>({
 
     const mount = mountRef.current;
     if (!mount) {
-      console.log("[RendererCanvas] mountRef is null");
+      if (DEV_LOGS) console.log("[RendererCanvas] mountRef is null");
       setDbg((d) => ({ ...d, phase: "ERROR", err: "mountRef is null", last: "mount null" }));
       return;
     }
 
-    // measure
-    const w0 = mount.clientWidth;
-    const h0 = mount.clientHeight;
-    if (DEV_LOGS) console.log("[RendererCanvas] mount size", w0, h0);
+    // measure (when streamOutputSize set, mount is sized to that for full-HD capture)
+    const w0 = streamOutputSize ? streamOutputSize[0] : mount.clientWidth;
+    const h0 = streamOutputSize ? streamOutputSize[1] : mount.clientHeight;
+    if (DEV_LOGS) console.log("[RendererCanvas] mount size", w0, h0, streamOutputSize ? "(stream)" : "");
     setDbg((d) => ({ ...d, w: w0, h: h0, last: `mount size ${w0}x${h0}` }));
 
     const scene = new THREE.Scene();
+    sceneRef.current = scene;
     scene.background = new THREE.Color(0x07070a);
 
     const camera = new THREE.PerspectiveCamera(28, w0 / Math.max(1, h0), 0.1, 200);
@@ -882,12 +1072,17 @@ const featRef = useRef<AudioFeatures>({
     renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
     renderer.setSize(w0, h0);
     renderer.outputColorSpace = THREE.SRGBColorSpace;
-    // Tone mapping will be set by filmicOn effect
     renderer.toneMapping = THREE.ACESFilmicToneMapping;
     renderer.toneMappingExposure = 1.0;
-    
-    // Store renderer ref for tone mapping/exposure updates
+
+    renderer.info.autoReset = false;
+
     rendererRef.current = renderer;
+
+    const composer = new EffectComposer(renderer);
+    composer.addPass(new RenderPass(scene, camera));
+    const bloomPass = new UnrealBloomPass(new THREE.Vector2(w0, h0), 2.5, 0.6, 0.2);
+    composer.addPass(bloomPass);
 
     mount.appendChild(renderer.domElement);
     
@@ -899,13 +1094,16 @@ const featRef = useRef<AudioFeatures>({
 
     // one more resize after layout settles
     requestAnimationFrame(() => {
-      const w = mount.clientWidth;
-      const h = mount.clientHeight;
+      const w = streamOutputSize ? streamOutputSize[0] : mount.clientWidth;
+      const h = streamOutputSize ? streamOutputSize[1] : mount.clientHeight;
       renderer.setSize(w, h);
       renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+      composer.setSize(w, h);
+      composer.setPixelRatio(renderer.getPixelRatio());
+      bloomPass.resolution.set(w, h);
       camera.aspect = w / Math.max(1, h);
       camera.updateProjectionMatrix();
-      console.log("[RendererCanvas] post-raf resize", w, h);
+      if (DEV_LOGS) console.log("[RendererCanvas] post-raf resize", w, h);
       setDbg((d) => ({ ...d, w, h, last: `post-raf resize ${w}x${h}` }));
     });
 
@@ -915,25 +1113,25 @@ const featRef = useRef<AudioFeatures>({
     const key = new THREE.DirectionalLight(0xffffff, 0);
     key.name = "KeyLight";
     key.position.set(LIGHT_POSITIONS.key.x, LIGHT_POSITIONS.key.y, LIGHT_POSITIONS.key.z);
-    key.castShadow = false; // No shadows
+    key.castShadow = false;
     scene.add(key);
 
     const fill = new THREE.DirectionalLight(0xffffff, 0);
     fill.name = "Fill";
     fill.position.set(LIGHT_POSITIONS.fill.x, LIGHT_POSITIONS.fill.y, LIGHT_POSITIONS.fill.z);
-    fill.castShadow = false; // No shadows
+    fill.castShadow = false;
     scene.add(fill);
 
     const rim = new THREE.DirectionalLight(0xffffff, 0);
     rim.name = "Rim";
     rim.position.set(LIGHT_POSITIONS.rim.x, LIGHT_POSITIONS.rim.y, LIGHT_POSITIONS.rim.z);
-    rim.castShadow = false; // No shadows
+    rim.castShadow = false;
     scene.add(rim);
 
     const top = new THREE.DirectionalLight(0xffffff, 0);
     top.name = "Top";
     top.position.set(LIGHT_POSITIONS.top.x, LIGHT_POSITIONS.top.y, LIGHT_POSITIONS.top.z);
-    top.castShadow = false; // No shadows
+    top.castShadow = false;
     scene.add(top);
 
     const ambient = new THREE.AmbientLight(0xffffff, 0);
@@ -948,7 +1146,7 @@ const featRef = useRef<AudioFeatures>({
       ["Top", top],
       ["Ambient", ambient],
     ]);
-    
+
     // Light update smoothing (exponential lerp rate per frame at 60fps)
     const LIGHT_SMOOTH_RATE = 0.15; // 0..1, higher = faster
     
@@ -1128,28 +1326,33 @@ const featRef = useRef<AudioFeatures>({
       controls.update();
     }
     
-    // Render state synchronization (camera + lights)
+    // Canvas-only: receive mixer time from main – no local animation driver (pure snapshot)
+    const receivedMixerTimeRef = { current: null as number | null };
+    
+    // Render state synchronization (camera + lights + mixer time)
     let renderStatePublisher: RenderStatePublisher | null = null;
     let renderStateSubscriber: RenderStateSubscriber | null = null;
     
     if (isCanvasOnly) {
-      // Canvas-only: subscribe to render state (camera + lights) from editor
-      // Do NOT compute camera or lighting - only apply received state
+      // Canvas-only: subscribe to render state from editor – camera, lights, mixer time
+      // Do NOT compute camera, lighting, or animation – only apply received state
       renderStateSubscriber = new RenderStateSubscriber(
         camera,
         controls,
         lights,
         (cameraState: CameraState) => {
           applyCameraState(cameraState, camera, controls);
-        }
+        },
+        (t) => { receivedMixerTimeRef.current = t; }
       );
     } else {
-      // Editor: publish render state (camera + lights) to canvas-only windows
+      // Editor: publish render state (camera + lights + mixer time) to canvas-only windows
       renderStatePublisher = new RenderStatePublisher(
         camera,
         controls,
         lights,
-        () => getCameraState(camera, controls)
+        () => getCameraState(camera, controls),
+        () => mixer?.time ?? 0
       );
     }
 
@@ -1179,6 +1382,9 @@ const featRef = useRef<AudioFeatures>({
     let mixer: THREE.AnimationMixer | null = null;
     let activeAction: THREE.AnimationAction | null = null;
     let gltfRoot: THREE.Object3D | null = null;
+    // Cache meshes with emissive materials to avoid scene.traverse every frame when lights off/on
+    type EmissiveEntry = { mesh: THREE.Mesh; mats: Array<{ mat: THREE.MeshStandardMaterial | THREE.MeshPhysicalMaterial; original: number }> };
+    let emissiveMeshesCache: EmissiveEntry[] = [];
 
     const actions = new Map<string, THREE.AnimationAction>();
     let initialRestSnap: Map<THREE.Bone, BoneSnapshot> | null = null;
@@ -1205,6 +1411,7 @@ const featRef = useRef<AudioFeatures>({
         const anyObj = obj as any;
         if (anyObj.isMesh) {
           const mesh = anyObj as THREE.Mesh;
+          if ((mesh.userData as any)?.__isWireOverlay) return;
           // Dispose geometry
           if (mesh.geometry) {
             mesh.geometry.dispose();
@@ -1319,33 +1526,58 @@ const featRef = useRef<AudioFeatures>({
     // This handles case-insensitive matching and ensures we work in the correct key-space
     const resolveMorphKeys = (uiKey: string): string[] => {
       if (!uiKey) return [];
-      
-      // First try exact match (most common case)
-      if (morphSlots.has(uiKey)) {
-        return [uiKey];
+      const profile = currentProfileRef.current;
+
+      // Macro: expand to target keys that exist in morphSlots
+      const macro = profile?.macroMorphs?.[uiKey];
+      if (macro?.length) {
+        const out: string[] = [];
+        for (const t of macro) {
+          if (morphSlots.has(t.key)) out.push(t.key);
+        }
+        if (out.length) return out;
       }
-      
+
+      // First try exact match (most common case)
+      if (morphSlots.has(uiKey)) return [uiKey];
+
       // Try case-insensitive match
       const uiKeyLower = uiKey.toLowerCase();
       const resolved: string[] = [];
       for (const slotKey of morphSlots.keys()) {
-        if (slotKey.toLowerCase() === uiKeyLower) {
-          resolved.push(slotKey);
-        }
+        if (slotKey.toLowerCase() === uiKeyLower) resolved.push(slotKey);
       }
-      
       return resolved;
     };
-    
-    const setMorphByKey = (name: string, value01: number) => {
+
+    // Writes directly to morph slots (no macro expansion). maxOverride: brukes av macro for targets uten morphConfig.
+    const setMorphByKeyDirect = (name: string, value01: number, maxOverride?: number) => {
       const slots = morphSlots.get(name);
       if (!slots || slots.length === 0) return;
-      const v = clamp01(value01);
+      const profile = currentProfileRef.current;
+      const max = maxOverride ?? profile?.morphConfig?.[name]?.max ?? 1;
+      const v = Math.max(0, Math.min(max, value01 * max));
       for (const slot of slots) {
         const inf = slot.mesh.morphTargetInfluences;
         if (!inf) continue;
         inf[slot.index] = v;
       }
+    };
+
+    const setMorphByKey = (name: string, value01: number) => {
+      const profile = currentProfileRef.current;
+
+      // Macro: drive multiple shape keys (one level only – targets are written direct, no recursive macro)
+      const macro = profile?.macroMorphs?.[name];
+      if (macro?.length) {
+        for (const t of macro) {
+          const w = t.weight ?? 1;
+          setMorphByKeyDirect(t.key, value01 * w, t.max);
+        }
+        return;
+      }
+
+      setMorphByKeyDirect(name, value01);
     };
 
     const getGain = (k: FeatureKey) => {
@@ -1369,24 +1601,40 @@ const featRef = useRef<AudioFeatures>({
         lastAppliedWigglePctRef.current = null; // Reset tracking when controller is disposed
       }
 
+      const thisLoadId = ++loadIdRef.current;
+      onAvatarLoadStartRef.current?.();
       loader.load(
         urlToLoad,
         (gltf: GLTF) => {
           console.log("[RendererCanvas] ✅ glb loaded:", urlToLoad);
           setDbg((d) => ({ ...d, phase: "LOADED", err: "", last: "gltf loaded ✅" }));
 
+          // Stale-load guard: only apply this result if this load is still the current one
+          if (currentModelUrlRef.current !== urlToLoad) {
+            disposeObject(gltf.scene);
+            if (DEV_LOGS) console.log("[RendererCanvas] Discarded stale load (url changed):", urlToLoad, "current:", currentModelUrlRef.current);
+            return;
+          }
+          // Race guard: another load started (e.g. StrictMode double-invoke). Ignore this result without disposing –
+          // gltf.scene may be cached and shared; disposing would corrupt a pending load.
+          if (loadIdRef.current !== thisLoadId) {
+            if (DEV_LOGS) console.log("[RendererCanvas] Discarded stale load (newer loadId):", urlToLoad, "thisLoadId:", thisLoadId, "current:", loadIdRef.current);
+            return;
+          }
+
           const resolvedAvatarId =
             selectedAvatarId || AVATAR_REGISTRY.find((a) => a.modelUrl === urlToLoad)?.id || "unknown";
 
-          // cleanup previous (GPU-safe disposal)
-          if (gltfRoot) {
+          currentProfileRef.current = getProfile(resolvedAvatarId) ?? null;
+
+          // cleanup previous (GPU-safe disposal). Skip dispose if gltfRoot === gltf.scene –
+          // same cached instance; disposing would corrupt the scene we're about to add.
+          if (gltfRoot && gltfRoot !== gltf.scene) {
             characterGroup.remove(gltfRoot);
             disposeObject(gltfRoot);
-            
-            // Clear spring-offset state (removed - no longer used)
-            
-            gltfRoot = null;
+            emissiveMeshesCache = [];
           }
+          gltfRoot = null;
 
           // Reset outfit map for new model
           outfitNodeMapRef.current = new Map();
@@ -1398,6 +1646,25 @@ const featRef = useRef<AudioFeatures>({
 
           gltfRoot = gltf.scene;
           characterGroup.add(gltfRoot);
+          gltfRootForBoneLookupRef.current = gltfRoot;
+          if (DEBUG_LOAD_DETERMINISM) console.log("[Load] model loaded, added to scene, loadId:", thisLoadId);
+
+          // Build cache of meshes with emissive materials (avoids scene.traverse every frame)
+          emissiveMeshesCache = [];
+          gltfRoot.traverse((obj) => {
+            if (!(obj instanceof THREE.Mesh) || !obj.material) return;
+            const mesh = obj;
+            const materials = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
+            const mats: Array<{ mat: THREE.MeshStandardMaterial | THREE.MeshPhysicalMaterial; original: number }> = [];
+            for (const mat of materials) {
+              if (mat instanceof THREE.MeshStandardMaterial || mat instanceof THREE.MeshPhysicalMaterial) {
+                const original = (mat as any).emissiveIntensity ?? 1.0;
+                if (!(mat as any).__originalEmissiveIntensity) (mat as any).__originalEmissiveIntensity = original;
+                mats.push({ mat, original });
+              }
+            }
+            if (mats.length > 0) emissiveMeshesCache.push({ mesh, mats });
+          });
 
           // Debug: inspect where dot-prefixed names actually land after GLB import
           // (node.name vs node.userData.name vs parent.name)
@@ -1460,7 +1727,6 @@ const featRef = useRef<AudioFeatures>({
             
             if (anyObj.isMesh) {
               const mesh = anyObj as THREE.Mesh;
-              
               // Store original emissive intensity for later restoration
               if (mesh.material) {
                 const materials = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
@@ -1515,10 +1781,76 @@ const featRef = useRef<AudioFeatures>({
             }
           });
 
+          // Create wireframe overlay material and add overlay per mesh/skinnedmesh (overlay only, avatar materials unchanged)
+          if (!sharedWireOverlayMatRef.current) {
+            const mat = new THREE.MeshBasicMaterial({
+              color: 0x999999,
+              wireframe: true,
+              transparent: true,
+              opacity: 0.8,
+              depthTest: true,
+              depthWrite: false,
+              polygonOffset: true,
+              polygonOffsetFactor: -2,
+              polygonOffsetUnits: -2,
+              side: THREE.FrontSide,
+            });
+            const uWireShellOffset = { value: 0.001 };
+            (mat.userData as any).uWireShellOffset = uWireShellOffset;
+            mat.onBeforeCompile = (shader) => {
+              shader.uniforms.uWireShellOffset = uWireShellOffset;
+              shader.vertexShader = shader.vertexShader.replace(
+                "#include <common>",
+                "#include <common>\nuniform float uWireShellOffset;"
+              );
+              shader.vertexShader = shader.vertexShader.replace(
+                "#include <skinning_vertex>",
+                `#include <skinning_vertex>
+\t#ifdef USE_SKINNING
+\ttransformed += normalize(objectNormal) * uWireShellOffset;
+\t#else
+\ttransformed += normalize(normal) * uWireShellOffset;
+\t#endif
+`
+              );
+            };
+            sharedWireOverlayMatRef.current = mat;
+          }
+          const wireMat = sharedWireOverlayMatRef.current;
+          gltfRoot.traverse((obj) => {
+            const anyObj = obj as any;
+            if ((obj as any).userData?.__isWireOverlay) return;
+            if (!anyObj.isMesh && !anyObj.isSkinnedMesh) return;
+            const child = obj as THREE.Mesh;
+            if (!child.geometry || !child.material || child.userData.wireOverlay != null) return;
+            let overlay: THREE.Mesh | THREE.SkinnedMesh;
+            if (anyObj.isSkinnedMesh) {
+              const skinned = child as THREE.SkinnedMesh;
+              const skinnedOverlay = new THREE.SkinnedMesh(skinned.geometry, wireMat);
+              skinnedOverlay.bind(skinned.skeleton, skinned.bindMatrix);
+              skinnedOverlay.skeleton = skinned.skeleton;
+              skinnedOverlay.bindMatrix.copy(skinned.bindMatrix);
+              skinnedOverlay.bindMatrixInverse.copy(skinned.bindMatrixInverse);
+              skinnedOverlay.morphTargetInfluences = skinned.morphTargetInfluences;
+              skinnedOverlay.morphTargetDictionary = skinned.morphTargetDictionary;
+              overlay = skinnedOverlay;
+            } else {
+              overlay = new THREE.Mesh(child.geometry, wireMat);
+            }
+            overlay.renderOrder = 999;
+            overlay.frustumCulled = false;
+            overlay.layers.set(0);
+            (overlay.userData as any).__isWireOverlay = true;
+            overlay.visible = !!wireframeEnabledRef.current;
+            child.add(overlay);
+            child.userData.wireOverlay = overlay;
+          });
+
           // Discover outfit options from the loaded avatar
           try {
             const res = extractOutfitOptions(gltfRoot);
             outfitNodeMapRef.current = res.idToObject;
+            if (DEBUG_LOAD_DETERMINISM) console.log("[Load] outfit nodes count:", res.idToObject.size, "options:", res.options.length);
             // Always call onOutfitOptions when outfits are discovered
             // This ensures outfits are always loaded in all states (REST, ANIM, etc.)
             // Store outfit data for potential re-call if callback was missed
@@ -1605,9 +1937,13 @@ const featRef = useRef<AudioFeatures>({
           fitToHeightAndGround(characterGroup, targetHeight);
           basePos.copy(characterGroup.position);
 
+          // Offset avatar forward (+Z) so rotation center appears 1.5% further back (-Z)
+          gltfRoot.position.z = targetHeight * 0.015;
+
           initialRestSnap = snapshotBones(gltfRoot);
           frozenRestSnap = null;
           lastFreezeToken = restFreezeRef.current;
+          if (DEBUG_LOAD_DETERMINISM) console.log("[Load] init done (morphs, rest snap, outfit map ready)");
 
           // Mixer is already null from cleanup above, but ensure it's null
           if (mixer) {
@@ -1904,8 +2240,13 @@ const featRef = useRef<AudioFeatures>({
               })(),
             });
           }
+          onAvatarLoadCompleteRef.current?.();
       },
-      undefined,
+      (xhr: ProgressEvent) => {
+        if (xhr.lengthComputable && xhr.total > 0) {
+          onAvatarLoadProgressRef.current?.(xhr.loaded / xhr.total);
+        }
+      },
       (err) => {
         console.error("[RendererCanvas] ❌ Failed to load model:", err);
         setDbg((d) => ({
@@ -1918,13 +2259,19 @@ const featRef = useRef<AudioFeatures>({
         // Notify parent about load error so it can revert to previous selection
         const resolvedAvatarId = selectedAvatarId || "unknown";
         onAvatarLoadErrorRef.current?.(resolvedAvatarId, err);
+        onAvatarLoadCompleteRef.current?.(); // Signal done so loading bar hides
       }
     );
     } // Close if (shouldLoadModel)
 
     const clock = new THREE.Clock();
     let rafId = 0;
-    
+    let intervalId = 0;
+    let debugIntervalId = 0;
+    let intervalFallbackActive = false; // when true, setInterval drives loop (for Syphon/canvas-only)
+    const SYPHON_FALLBACK_FPS = 60;
+    let lastPolygonCount = 0;
+
     // FPS/dt tracking
     let fpsFrameCount = 0;
     let fpsLastTime = performance.now();
@@ -1966,20 +2313,65 @@ const featRef = useRef<AudioFeatures>({
       }
     };
 
+    const doMainRender = () => {
+      composer.render();
+    };
+
     const animate = () => {
       try {
+      // When stream or fullscreen canvas-only view: use setInterval so we're not throttled when window loses focus or is occluded
+      if (shouldUseInterval() && !intervalFallbackActive) {
+        intervalFallbackActive = true;
+        if (rafId) { cancelAnimationFrame(rafId); rafId = 0; }
+        intervalId = window.setInterval(animate, 1000 / SYPHON_FALLBACK_FPS);
+        if (process.env.NODE_ENV !== "production") {
+          console.log("[main] scheduler = interval, hidden=" + document.hidden + ", focus=" + document.hasFocus());
+        }
+      }
+      if (intervalFallbackActive && !shouldUseInterval()) {
+        intervalFallbackActive = false;
+        if (intervalId) { clearInterval(intervalId); intervalId = 0; }
+        if (process.env.NODE_ENV !== "production") {
+          console.log("[main] scheduler = raf, hidden=" + document.hidden + ", focus=" + document.hasFocus());
+        }
+        startRafLoop();
+      }
+
       const dt = clock.getDelta();
       controls?.update();
+
+        // Wireframe fade: 1s linear interpolasjon (retarget on toggle)
+        const wireMat = sharedWireOverlayMatRef.current;
+        if (wireMat) {
+          const target = wireframeTargetRef.current;
+          const from = wireframeOpacityRef.current;
+          const elapsed = performance.now() - wireframeFadeStartRef.current;
+          const t = Math.max(0, Math.min(1, elapsed / WIREFRAME_FADE_DURATION_MS));
+          const next = from + (target - from) * t;
+          const clamped = Math.max(0, Math.min(0.8, next));
+          wireframeOpacityRef.current = clamped;
+          wireMat.opacity = clamped;
+          const root = gltfRootForBoneLookupRef.current;
+          if (root) {
+            root.traverse((obj) => {
+              const anyObj = obj as any;
+              if (!anyObj.isMesh && !anyObj.isSkinnedMesh) return;
+              const wireOverlay = (obj as THREE.Mesh).userData?.wireOverlay as THREE.Mesh | undefined;
+              if (!wireOverlay) return;
+              wireOverlay.visible = clamped > 0.001;
+            });
+          }
+        }
         
         // FPS/dt logging and stats update
         fpsFrameCount++;
         const now = performance.now();
         const elapsed = now - fpsLastTime;
         
-        // Update FPS and polygon count in dbg state (every second)
-        if (elapsed >= 1000) {
+        // Update FPS and polygon count in dbg state (every second) - dev only to avoid re-renders in prod
+        if (elapsed >= 1000 && process.env.NODE_ENV !== "production") {
           const avgFPS = Math.round((fpsFrameCount / elapsed) * 1000);
-          const polygonCount = renderer.info.render.triangles || 0;
+          const polygonCount = lastPolygonCount || 0;
           setDbg((d) => ({ ...d, fps: avgFPS, polygons: polygonCount }));
           
           if (DEV_LOGS) { // Every ~2 seconds, only if debug enabled
@@ -2050,7 +2442,8 @@ const featRef = useRef<AudioFeatures>({
             }
             applyRestOnce();
           } else {
-            if (mixer) mixer.timeScale = animationSpeedRef.current; // Use current animation speed
+            // Speed is applied only on the action (setEffectiveTimeScale), not on mixer, to avoid double-apply when switching clips
+            if (mixer) mixer.timeScale = 1;
             if (actions.has(mode)) playByNameHard(mode);
           }
         }
@@ -2088,8 +2481,12 @@ const featRef = useRef<AudioFeatures>({
           // Clamp dt (min 1e-4, max 1/30)
           const clampedDt = Math.max(1e-4, Math.min(dt, 1.0 / 30.0));
           
-          // CRITICAL: mixer.update() MUST run even in REST mode
-          mixer.update(clampedDt);
+          // Canvas-only: use mixer time from main – no local driver, pure snapshot
+          if (isCanvasOnly && receivedMixerTimeRef.current !== null) {
+            mixer.setTime(receivedMixerTimeRef.current);
+          } else {
+            mixer.update(clampedDt);
+          }
           
           // CRITICAL: updateMatrixWorld MUST run even in REST mode
           gltfRoot.updateMatrixWorld(true);
@@ -2208,29 +2605,33 @@ const featRef = useRef<AudioFeatures>({
           // input from routing/ART. Unselected morphs are deterministically set to 0.
           // ============================================================================
           const selectedResolvedSet = new Set<string>();
-          for (const uiKey of (selectedMorphKeys ?? [])) {
+          const currentSelectedMorphKeys = selectedMorphKeysRef.current ?? [];
+          for (const uiKey of currentSelectedMorphKeys) {
             if (userKeys.has(uiKey)) continue; // Skip user sliders
             
             // Resolve UI key to actual slot keys
             const resolved = resolveMorphKeys(uiKey);
+            const isMacro = currentProfileRef.current?.macroMorphs?.[uiKey]?.length;
             for (const resolvedKey of resolved) {
               if (morphSlots.has(resolvedKey)) {
                 selectedResolvedSet.add(resolvedKey);
               }
             }
+            // uiKey (macro or routing key) is used in morphSmooth/touched; include for decay (REST)
+            if (resolved.length > 0 || isMacro) selectedResolvedSet.add(uiKey);
           }
           
           // FAIL-OPEN: If selectedResolvedSet is empty, disable Selected Gate to restore baseline
           // This prevents system from dying when resolver returns empty set (key-space mismatch)
           const selectedGateEnabled = selectedResolvedSet.size > 0;
-          if (!selectedGateEnabled && selectedMorphKeys && selectedMorphKeys.length > 0) {
+          if (!selectedGateEnabled && currentSelectedMorphKeys.length > 0) {
             // Log warning once per session (throttled)
             if (process.env.NODE_ENV !== 'production' && DEV_LOGS) {
               const warningKey = '__selectedGateWarningLogged';
               if (!(window as any)[warningKey]) {
                 console.warn('[SELECTED GATE] Disabled because resolved set is empty (resolver mismatch).', {
-                  selectedMorphKeys,
-                  selectedMorphKeysLength: selectedMorphKeys.length,
+                  selectedMorphKeys: currentSelectedMorphKeys,
+                  selectedMorphKeysLength: currentSelectedMorphKeys.length,
                   selectedResolvedSetSize: selectedResolvedSet.size,
                   morphSlotsKeys: Array.from(morphSlots.keys()).slice(0, 10), // First 10 for debugging
                 });
@@ -2247,7 +2648,8 @@ const featRef = useRef<AudioFeatures>({
           // ============================================================================
           const isSelectedResolved = (mk: string): boolean => {
             // Fail-open: If selectedMorphKeys is not provided or empty, allow all
-            if (!selectedMorphKeys || selectedMorphKeys.length === 0) {
+            const keys = selectedMorphKeysRef.current ?? [];
+            if (keys.length === 0) {
               return true;
             }
             
@@ -2400,32 +2802,7 @@ const featRef = useRef<AudioFeatures>({
             }
           }
 
-          // Check if REST mode needs to recalculate (dirty flag)
-          if (mode === REST_KEY && !restDirtyRef.current) {
-            // Check if userMorphs changed
-            const userMorphsChanged = JSON.stringify(userMorphs) !== JSON.stringify(prevUserMorphsRef.current);
-            
-            // Check if audio features changed (only if audio is active)
-            let audioChanged = false;
-            if (hasAnyRoute) {
-              const prevF = prevFeatRef.current;
-              audioChanged = Math.abs((f.rms || 0) - (prevF.rms || 0)) > 0.001 ||
-                             Math.abs((f.low || 0) - (prevF.low || 0)) > 0.001 ||
-                             Math.abs((f.mid || 0) - (prevF.mid || 0)) > 0.001 ||
-                             Math.abs((f.high || 0) - (prevF.high || 0)) > 0.001;
-            }
-            
-            // Skip apply if nothing changed
-            // NOTE: Selection changes are already handled above and will set restDirtyRef
-            if (!userMorphsChanged && !audioChanged) {
-              // Skip to render - no need to recalculate
-            } else {
-              restDirtyRef.current = true; // Mark dirty for next frame
-            }
-          }
-
-          // Only apply if dirty (or not in REST mode)
-          if (mode !== REST_KEY || restDirtyRef.current) {
+          // Morph apply runs every frame (identical for REST and animations)
             // MECHANICAL 1:1 APPLY with minimal visual smoothing
             // All analysis, filtering and smoothing happens BEFORE mapped (in audio pipeline)
             // After mapped: direct 1:1 target, with minimal visual smoothing to reduce frame noise
@@ -2450,42 +2827,36 @@ const featRef = useRef<AudioFeatures>({
               const mapped01 = clamp01(Number.isFinite(mappedRaw) ? mappedRaw : 0);
               
               // Use external trigger signal from PlayPage (same as LOOP/RANDOM uses)
-              const fkTrigger = featureTriggersRef.current[fk] === true;
+              const fkTrigger = featureTriggersRef.current?.[fk] === true;
               
               if (mapped01 <= 0) continue;
 
         for (const uiKey of targets) {
           if (userKeys.has(uiKey)) continue;
-          
-          // CRITICAL: Resolve UI key to actual slot keys (handles case-insensitive matching)
+
+          const profile = currentProfileRef.current;
+          const isMacro = profile?.macroMorphs?.[uiKey]?.length;
           const resolvedKeys = resolveMorphKeys(uiKey);
-          if (resolvedKeys.length === 0) continue; // Skip if no matching slots found
-          
-          // Process each resolved key (usually 1:1, but can be 1→N)
-          for (const resolvedKey of resolvedKeys) {
-            // SELECTED GATE: Only process morphs that are selected in UI (fail-open if gate disabled)
-            // This is the core rule: unselected morphs never get input from routing/ART
-            if (selectedGateEnabled && !selectedResolvedSet.has(resolvedKey)) {
+          if (resolvedKeys.length === 0) continue;
+
+          // For macros: store the macro key in desired/touched so we apply once with weight.
+          // For non-macros: store each resolved key (existing behavior).
+          const keysToAdd = isMacro ? [uiKey] : resolvedKeys;
+
+          for (const key of keysToAdd) {
+            const isSelected = resolvedKeys.some((rk) => selectedResolvedSet.has(rk));
+            if (selectedGateEnabled && !isSelected) {
               if (process.env.NODE_ENV !== 'production' && DEV_LOGS) {
-                console.log('[SELECTED GATE] Skipping unselected morph:', resolvedKey, 'from routing:', fk);
+                console.log('[SELECTED GATE] Skipping unselected morph:', key, 'from routing:', fk);
               }
               continue;
             }
 
-            // Mark this resolvedKey as touched (got input from routing this frame)
-            touched.add(resolvedKey);
-            
-            // Update health check tracking
-            lastTouchAt.set(resolvedKey, now);
-
-            // Direct accumulation: if multiple FeatureKeys route to same morph, sum them
-            const prev = desired.get(resolvedKey) ?? 0;
-            desired.set(resolvedKey, clamp01(prev + mapped01)); // 1:1, no curve transformation
-            
-            // Inherit fkTrigger for this resolvedKey (if any FeatureKey triggers, morphKey inherits it)
-            if (fkTrigger) {
-              desiredTrigger.set(resolvedKey, true);
-            }
+            touched.add(key);
+            lastTouchAt.set(key, now);
+            const prev = desired.get(key) ?? 0;
+            desired.set(key, clamp01(prev + mapped01));
+            if (fkTrigger) desiredTrigger.set(key, true);
           }
         }
             }
@@ -2511,7 +2882,8 @@ const featRef = useRef<AudioFeatures>({
             
             for (const mk of allMorphKeys) {
               if (userKeys.has(mk)) continue;
-              if (!morphSlots.has(mk)) continue; // Skip if not in mesh
+              const isMacroKey = currentProfileRef.current?.macroMorphs?.[mk]?.length;
+              if (!morphSlots.has(mk) && !isMacroKey) continue; // Skip if not in mesh and not a macro
               
               // SELECTED GATE: Only process morphs that are selected (fail-open if gate disabled)
               if (selectedGateEnabled && !selectedResolvedSet.has(mk)) continue;
@@ -2711,8 +3083,9 @@ const featRef = useRef<AudioFeatures>({
               // SELECTED GATE: Only decay morphs that are selected (fail-open if gate disabled)
               if (selectedGateEnabled && !selectedResolvedSet.has(mk)) continue;
               
-              // Skip if not in mesh
-              if (!morphSlots.has(mk)) continue;
+              // Skip if not in mesh and not a macro (macro keys drive targets via setMorphByKey)
+              const isMacroKey = currentProfileRef.current?.macroMorphs?.[mk]?.length;
+              if (!morphSlots.has(mk) && !isMacroKey) continue;
               
               // Skip if morph is in desired this frame (it's being actively driven)
               if (desired.has(mk)) continue;
@@ -2727,9 +3100,10 @@ const featRef = useRef<AudioFeatures>({
                 if (artState?.isArtTarget) continue;
               }
               
-              // Decay towards 0 using same smoothing constant as normal mode
+              // Decay towards 0 (same constant for all modes)
+              const decaySmooth = SMOOTH;
               const current = morphSmooth.get(mk) ?? 0;
-              const decayed = current + (0 - current) * SMOOTH;
+              const decayed = current + (0 - current) * decaySmooth;
               
               // If value is very small, set to 0 and delete to avoid accumulation
               if (Math.abs(decayed) < 0.0005) {
@@ -2748,8 +3122,9 @@ const featRef = useRef<AudioFeatures>({
             // CRITICAL: This must run AFTER audio→morph mapping so userMorphs can override audio
             // BUT: Deselected/killed morphs must NEVER be written by sliders - deselection wins
       for (const [name, val] of Object.entries(userMorphs)) {
-        if (!morphSlots.has(name)) continue;
-        
+        const isMacro = currentProfileRef.current?.macroMorphs?.[name];
+        if (!morphSlots.has(name) && !isMacro) continue;
+
         // SELECTED GATE: User sliders can only control selected morphs
         // (Unselected morphs are reset to 0 before render)
         // Note: userKeys are already exempt from selectedResolvedSet, so this is just for clarity
@@ -2760,13 +3135,6 @@ const featRef = useRef<AudioFeatures>({
         lastWriteAt.set(name, now);
       }
 
-            // Mark clean after apply (REST mode only)
-            if (mode === REST_KEY) {
-              restDirtyRef.current = false;
-              prevUserMorphsRef.current = { ...userMorphs };
-              prevFeatRef.current = { ...f };
-            }
-          }
           
           // ============================================================================
           // Debug: Log REST apply (throttled, dev-only)
@@ -2831,6 +3199,12 @@ const featRef = useRef<AudioFeatures>({
             characterGroup.position.set(basePos.x + off[0], basePos.y + off[1], basePos.z + off[2]);
             if (autoRotRef.current) characterGroup.rotation.y += 0.35 * dt;
           } // End of animation-specific positioning/autorotate
+
+          // Rotation slider: 0 = off, 1 = 1 rps (360° in 1s). Delta-time based, no snap-back.
+          const rps = rotationSpeedRef.current;
+          if (rps > 0 && gltfRoot) {
+            characterGroup.rotation.y += rps * (2 * Math.PI) * dt;
+          }
           
           // CRITICAL: Lighting and skeleton updates run for BOTH REST and animations
           // This ensures REST mode gets proper lighting
@@ -2925,36 +3299,19 @@ const featRef = useRef<AudioFeatures>({
                 scene.environment = null;
               }
               
-              // Enforce: disable material emissive (multiply by 0)
-              scene.traverse((obj) => {
-                if (obj instanceof THREE.Mesh && obj.material) {
-                  const materials = Array.isArray(obj.material) ? obj.material : [obj.material];
-                  for (const mat of materials) {
-                    if (mat instanceof THREE.MeshStandardMaterial || mat instanceof THREE.MeshPhysicalMaterial) {
-                      // Store original emissive intensity if not already stored
-                      if (!(mat as any).__originalEmissiveIntensity) {
-                        (mat as any).__originalEmissiveIntensity = (mat as any).emissiveIntensity || 1.0;
-                      }
-                      // Set emissive intensity to 0 when all lights are off
-                      (mat as any).emissiveIntensity = 0;
-                    }
-                  }
-                }
-              });
+              // Enforce: disable material emissive (use cached list instead of scene.traverse)
+              for (const { mats } of emissiveMeshesCache) {
+                for (const { mat } of mats) (mat as any).emissiveIntensity = 0;
+              }
             } else {
               // Restore original emissive intensity when lights are on
-              scene.traverse((obj) => {
-                if (obj instanceof THREE.Mesh && obj.material) {
-                  const materials = Array.isArray(obj.material) ? obj.material : [obj.material];
-                  for (const mat of materials) {
-                    if (mat instanceof THREE.MeshStandardMaterial || mat instanceof THREE.MeshPhysicalMaterial) {
-                      if ((mat as any).__originalEmissiveIntensity !== undefined) {
-                        (mat as any).emissiveIntensity = (mat as any).__originalEmissiveIntensity;
-                      }
-                    }
+              for (const { mats } of emissiveMeshesCache) {
+                for (const { mat } of mats) {
+                  if ((mat as any).__originalEmissiveIntensity !== undefined) {
+                    (mat as any).emissiveIntensity = (mat as any).__originalEmissiveIntensity;
                   }
                 }
-              });
+              }
             }
           }
           
@@ -3089,8 +3446,59 @@ const featRef = useRef<AudioFeatures>({
             }
           }
           
+          // Camera preset: save/restore per-preset state; lerp only when user just clicked a preset (editor only)
+          if (!isCanvasOnly && controls) {
+            const FOV_50MM = 40;
+            const DEFAULT_PRESETS: Record<string, { pos: { x: number; y: number; z: number }; targetY: number }> = {
+              cam1: { pos: { x: 0, y: 1.25, z: 3.2 }, targetY: 0.9 },
+              cam2: { pos: { x: 0, y: 1.42, z: 1.0 }, targetY: 1.3 },
+              cam3: { pos: { x: 0, y: 1.46, z: 0.4 }, targetY: 1.46 },
+            };
+
+            if (presetToSaveRef.current) {
+              const key = presetToSaveRef.current;
+              savedCameraStateRef.current[key] = {
+                position: { x: camera.position.x, y: camera.position.y, z: camera.position.z },
+                target: { x: controls.target.x, y: controls.target.y, z: controls.target.z },
+                fov: camera instanceof THREE.PerspectiveCamera ? camera.fov : FOV_50MM,
+              };
+              presetToSaveRef.current = null;
+            }
+
+            const cam = activeCamRef.current;
+            const shouldLerp = lastPresetReachedRef.current !== cam;
+            const saved = savedCameraStateRef.current[cam];
+            const defaultPreset = DEFAULT_PRESETS[cam];
+            const targetPos = saved
+              ? saved.position
+              : defaultPreset
+                ? { x: defaultPreset.pos.x, y: defaultPreset.pos.y, z: defaultPreset.pos.z }
+                : null;
+            const targetLook = saved
+              ? saved.target
+              : defaultPreset
+                ? { x: 0, y: defaultPreset.targetY, z: 0 }
+                : null;
+            const targetFov = saved ? saved.fov : FOV_50MM;
+
+            if (targetPos && targetLook && shouldLerp) {
+              camera.position.set(targetPos.x, targetPos.y, targetPos.z);
+              controls.target.set(targetLook.x, targetLook.y, targetLook.z);
+              if (camera instanceof THREE.PerspectiveCamera) {
+                camera.fov = targetFov;
+                camera.updateProjectionMatrix();
+              }
+              controls.update();
+              lastPresetReachedRef.current = cam;
+            }
+          }
+          
+          if (gltfRoot) updateEyePupilGlow(gltfRoot, bloomPass, dt); else updateEyePupilGlow(null, bloomPass, dt);
           // CRITICAL: Always render (for both REST and animations)
-      renderer.render(scene, camera);
+          doMainRender();
+          lastPolygonCount = renderer.info.render.triangles || 0;
+          renderer.info.reset();
+          onAfterRenderRef.current?.();
         } // End of if (mixer && gltfRoot) - update pipeline
       } // End of if (gltfRoot) - animation handling
       
@@ -3101,7 +3509,7 @@ const featRef = useRef<AudioFeatures>({
         const selectedResolvedSetForReset = new Set<string>();
         const userMorphsForReset = userMorphsRef.current ?? {};
         const userKeysForReset = new Set(Object.keys(userMorphsForReset));
-        for (const uiKey of (selectedMorphKeys ?? [])) {
+        for (const uiKey of (selectedMorphKeysRef.current ?? [])) {
           if (userKeysForReset.has(uiKey)) continue;
           const resolved = resolveMorphKeys(uiKey);
           for (const resolvedKey of resolved) {
@@ -3114,7 +3522,11 @@ const featRef = useRef<AudioFeatures>({
         if (selectedResolvedSetForReset.size > 0) {
           applyUnselectedMorphReset(selectedResolvedSetForReset);
         }
-        renderer.render(scene, camera);
+        if (gltfRoot) updateEyePupilGlow(gltfRoot, bloomPass, dt); else updateEyePupilGlow(null, bloomPass, dt);
+        doMainRender();
+        lastPolygonCount = renderer.info.render.triangles || 0;
+        renderer.info.reset();
+        onAfterRenderRef.current?.();
       }
     } catch (error) {
         // Never let animate loop crash - always continue rendering
@@ -3124,7 +3536,7 @@ const featRef = useRef<AudioFeatures>({
           const selectedResolvedSetForReset = new Set<string>();
           const userMorphsForReset = userMorphsRef.current ?? {};
           const userKeysForReset = new Set(Object.keys(userMorphsForReset));
-          for (const uiKey of (selectedMorphKeys ?? [])) {
+          for (const uiKey of (selectedMorphKeysRef.current ?? [])) {
             if (userKeysForReset.has(uiKey)) continue;
             const resolved = resolveMorphKeys(uiKey);
             for (const resolvedKey of resolved) {
@@ -3137,32 +3549,86 @@ const featRef = useRef<AudioFeatures>({
           if (selectedResolvedSetForReset.size > 0) {
             applyUnselectedMorphReset(selectedResolvedSetForReset);
           }
-          renderer.render(scene, camera);
+          if (gltfRoot) updateEyePupilGlow(gltfRoot, bloomPass, 1 / 60); else updateEyePupilGlow(null, bloomPass, 1 / 60);
+          doMainRender();
+          lastPolygonCount = renderer.info.render.triangles || 0;
+          renderer.info.reset();
+          onAfterRenderRef.current?.();
         } catch (renderError) {
           console.error("[RendererCanvas] Error in renderer.render():", renderError);
         }
       }
-      
-      // Always schedule next frame, even if there was an error
+
+      // Schedule next: rAF normally; when using interval fallback (Syphon), interval drives us
+      if (!intervalFallbackActive) rafId = requestAnimationFrame(animate);
+    };
+
+    const startRafLoop = () => {
       rafId = requestAnimationFrame(animate);
     };
 
-    animate();
+    const streamOutputActive = () =>
+      typeof document !== "undefined" &&
+      canvasOnlyWindowRef?.current &&
+      !canvasOnlyWindowRef.current.closed;
+    const shouldUseInterval = () => streamOutputActive() || forceContinuousRenderRef.current;
+
+    const logScheduler = () => {
+      if (process.env.NODE_ENV !== "production") {
+        const hidden = typeof document !== "undefined" ? document.hidden : false;
+        const focus = typeof document !== "undefined" ? document.hasFocus() : false;
+        console.log("[main] scheduler = " + (intervalFallbackActive ? "interval" : "raf") + ", hidden=" + hidden + ", focus=" + focus);
+      }
+    };
+
+    const onVisibilityChange = () => { logScheduler(); };
+    const onFocus = () => { logScheduler(); };
+    const onBlur = () => { logScheduler(); };
+
+    if (typeof document !== "undefined") {
+      document.addEventListener("visibilitychange", onVisibilityChange);
+      window.addEventListener("focus", onFocus);
+      window.addEventListener("blur", onBlur);
+      if (process.env.NODE_ENV !== "production") {
+        debugIntervalId = window.setInterval(logScheduler, 1000);
+      }
+      if (shouldUseInterval()) {
+        intervalFallbackActive = true;
+        intervalId = window.setInterval(animate, 1000 / SYPHON_FALLBACK_FPS);
+        if (process.env.NODE_ENV !== "production") {
+          console.log("[main] scheduler = interval (stream/canvas-only view), hidden=" + document.hidden + ", focus=" + document.hasFocus());
+        }
+      } else {
+        animate();
+      }
+    } else {
+      animate();
+    }
 
     const onResize = () => {
-      const w = mount.clientWidth;
-      const h = mount.clientHeight;
+      const w = streamOutputSize ? streamOutputSize[0] : mount.clientWidth;
+      const h = streamOutputSize ? streamOutputSize[1] : mount.clientHeight;
       camera.aspect = w / Math.max(1, h);
       camera.updateProjectionMatrix();
       renderer.setSize(w, h);
       renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+      composer.setSize(w, h);
+      composer.setPixelRatio(renderer.getPixelRatio());
+      bloomPass.resolution.set(w, h);
       setDbg((d) => ({ ...d, w, h, last: `resize ${w}x${h}` }));
     };
 
     window.addEventListener("resize", onResize);
 
     return () => {
-      cancelAnimationFrame(rafId);
+      if (rafId) cancelAnimationFrame(rafId);
+      if (intervalId) clearInterval(intervalId);
+      if (typeof document !== "undefined") {
+        document.removeEventListener("visibilitychange", onVisibilityChange);
+        window.removeEventListener("focus", onFocus);
+        window.removeEventListener("blur", onBlur);
+        if (debugIntervalId) clearInterval(debugIntervalId);
+      }
       window.removeEventListener("resize", onResize);
       controls?.dispose();
         
@@ -3180,30 +3646,34 @@ const featRef = useRef<AudioFeatures>({
         characterGroup.remove(gltfRoot);
         disposeObject(gltfRoot);
         gltfRoot = null;
+        emissiveMeshesCache = [];
+        gltfRootForBoneLookupRef.current = null;
       }
 
       scene.remove(characterGroup);
+      sceneRef.current = null;
 
       renderer.dispose();
       renderer.domElement.remove();
     };
-  }, [enableOrbitControls, isCanvasOnly, logMorphTargets, modelUrl, selectedAvatarId, targetHeight, selectedAnimation]);
+  }, [enableOrbitControls, isCanvasOnly, logMorphTargets, modelUrl, selectedAvatarId, targetHeight, streamOutputSize?.[0], streamOutputSize?.[1]]);
 
   return (
     <div
       style={{
         position: "relative",
-        width: "100%",
-        height: "100%",
+        width: streamOutputSize ? streamOutputSize[0] : "100%",
+        height: streamOutputSize ? streamOutputSize[1] : "100%",
         overflow: "hidden",
         background: "#c0abb2ff",
       }}
     >
       <div ref={mountRef} style={{ position: "absolute", inset: 0 }} />
 
-      {/* ✅ Visible model debug (hidden in canvas-only window) */}
+      {/* ✅ Visible model debug (hidden in canvas-only window + mobile) */}
       {!isCanvasOnly && (
       <div
+        className="rendererDebugOverlay"
         style={{
           position: "absolute",
           left: 12,

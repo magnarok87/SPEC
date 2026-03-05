@@ -7,7 +7,21 @@ import path from "path";
 
 const nextConfig: NextConfig = {
   /* config options here */
-  
+
+  // Optional: cache static assets under /models and /audio (long max-age for immutable filenames)
+  async headers() {
+    return [
+      {
+        source: "/models/:path*",
+        headers: [{ key: "Cache-Control", value: "public, max-age=31536000, immutable" }],
+      },
+      {
+        source: "/audio/:path*",
+        headers: [{ key: "Cache-Control", value: "public, max-age=31536000, immutable" }],
+      },
+    ];
+  },
+
   // Add empty Turbopack config to silence warning about webpack config
   // Next.js 16 uses Turbopack by default, but webpack config still works
   turbopack: {},

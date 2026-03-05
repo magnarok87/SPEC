@@ -39,3 +39,7 @@ yarn-error.log*
 # typescript
 *.tsbuildinfo
 next-env.d.ts
+
+# Large GLB assets (over GitHub 100MB limit; add locally or use Git LFS)
+public/models/Female.glb
+public/models/Female_02.glb

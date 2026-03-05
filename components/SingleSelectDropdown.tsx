@@ -46,7 +46,7 @@ export default function SingleSelectDropdown({ value, options, onChange, placeho
           boxSizing: "border-box",
         }}
       >
-        <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{selectedLabel}</span>
+        <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", fontSize: 11 }}>{selectedLabel}</span>
         <span
           aria-hidden="true"
           style={{
@@ -112,7 +112,7 @@ export default function SingleSelectDropdown({ value, options, onChange, placeho
                   opacity: opt.disabled ? 0.5 : (selected ? 1 : 0.92),
                 }}
               >
-                <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{opt.label}</span>
+                <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", fontSize: 11 }}>{opt.label}</span>
                 <span style={{ opacity: selected ? 0.85 : 0, fontSize: 12, lineHeight: "12px" }}>✓</span>
               </button>
             );

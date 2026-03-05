@@ -3,6 +3,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AUDIO_TUNING, FeatureTuning, LegacyOnsetTuning } from "../lib/audioTuning";
 import { initSlowBrain, runSlowBrain, resetSlowBrain, type AiFeatures } from "../lib/slowBrain";
+import DebugPanel from "./DebugPanel";
 
 /**
  * ✅ Features include:
@@ -48,8 +49,12 @@ export type LightingRawFeatures = {
 
 type Props = {
   demoUrl: string;
-  onFeatures: (f: AudioFeatures, analysisGain?: number, auto?: AudioFeatures, raw?: LightingRawFeatures) => void; // Hot features (for parameters/avatar) + analysisGain + optional auto features (for lighting) + optional raw features (for lighting)
+  onFeatures: (f: AudioFeatures, analysisGain?: number, auto?: AudioFeatures, raw?: LightingRawFeatures, ai?: AiFeatures) => void; // Hot features + analysisGain + optional auto + optional raw (lighting) + optional AI features (World Data)
   onPlayState?: (playing: boolean) => void;
+  /** Notify parent when input selection changes (e.g. "worldData" vs device id). */
+  onInputChange?: (selectedId: string) => void;
+  /** World Data: values sent to parameters (source id → 0..1). DebugPanel shows these so they match the parameter panel. */
+  worldDataParameterValues?: Record<string, number>;
 };
 
 const clamp01 = (x: number) => Math.max(0, Math.min(1, x));
@@ -197,7 +202,7 @@ function runLegacyOnsetEngine(
   return shaped;
 }
 
-export default function AudioController({ demoUrl, onFeatures, onPlayState }: Props) {
+export default function AudioController({ demoUrl, onFeatures, onPlayState, onInputChange, worldDataParameterValues }: Props) {
   // WebAudio
   const ctxRef = useRef<AudioContext | null>(null);
   const analyserHotRef = useRef<AnalyserNode | null>(null); // Hot analyser (after analysisGain, for parameters/avatar)
@@ -228,6 +233,8 @@ export default function AudioController({ demoUrl, onFeatures, onPlayState }: Pr
   const timeDataHotRef = useRef<Float32Array | null>(null);
   const freqDataHotRef = useRef<Uint8Array | null>(null);
   const prevMagHotRef = useRef<Float32Array | null>(null);
+  const prevMagLowHotRef = useRef<Float32Array | null>(null);
+  const prevMagHighHotRef = useRef<Float32Array | null>(null);
   
   // Light analyser buffers (for lighting only, after AGC)
   const timeDataLightRef = useRef<Float32Array | null>(null);
@@ -244,7 +251,18 @@ export default function AudioController({ demoUrl, onFeatures, onPlayState }: Pr
   const [running, setRunning] = useState(false);
 
   const [devices, setDevices] = useState<MediaDeviceInfo[]>([]);
-  const [selectedDeviceId, setSelectedDeviceId] = useState<string>("default");
+  const [selectedDeviceId, setSelectedDeviceId] = useState<string>("worldData");
+  const selectedDeviceIdRef = useRef(selectedDeviceId);
+  useEffect(() => {
+    selectedDeviceIdRef.current = selectedDeviceId;
+  }, [selectedDeviceId]);
+  const onFeaturesRef = useRef(onFeatures);
+  useEffect(() => {
+    onFeaturesRef.current = onFeatures;
+  }, [onFeatures]);
+  useEffect(() => {
+    onInputChange?.(selectedDeviceId);
+  }, [selectedDeviceId, onInputChange]);
 
   // defaults from tuning
   const [analysisGainUI, setAnalysisGainUI] = useState(AUDIO_TUNING.ui.defaultAnalysisGain);
@@ -297,9 +315,17 @@ export default function AudioController({ demoUrl, onFeatures, onPlayState }: Pr
   const fluxBaselineAutoRef = useRef(0);
   const fluxPeakAutoRef = useRef(0);
   
-  // Debug logging
-  const DEBUG_AUDIO = true;
+  // Debug logging (dev only; avoid hot-path overhead in production)
+  const DEBUG_AUDIO = process.env.NODE_ENV !== "production";
   const lastDebugLogRef = useRef(0);
+
+  const uiSpectrumFadeRef = useRef(0);
+  const uiSpectrumFadeTargetRef = useRef(0);
+
+  const uiFadeRef = useRef(1);
+  const uiFadeRafRef = useRef<number | null>(null);
+  const lastSpectrumSampleRateRef = useRef(44100);
+  const lastSpectrumFftSizeRef = useRef(2048);
 
   // ✅ ONSET flash-hold (for very visible pulses)
   const onsetHoldRef = useRef<{ t: number; low: number; high: number }>({ t: 0, low: 0, high: 0 });
@@ -349,7 +375,7 @@ const onsetPulseRef = useRef({
     return value || fallback;
   }, []);
 
-  const drawSpectrum = useCallback((mag: Uint8Array, sampleRate: number, fftSize: number) => {
+  const drawSpectrum = useCallback((mag: Uint8Array, sampleRate: number, fftSize: number, fadeAlpha: number = 1) => {
     const canvas = spectrumCanvasRef.current;
     if (!canvas) return;
 
@@ -415,6 +441,8 @@ const onsetPulseRef = useRef({
     const barCount = Math.min(240, Math.floor(w / 6));
     const barW = w / barCount;
 
+    const a = Math.max(0, Math.min(1, fadeAlpha));
+
     ctx.fillStyle = lineColor;
 
     const barThickness = parseFloat(getCSSVar(wrapper, "--wf-bar-thickness", "1"));
@@ -427,7 +455,7 @@ const onsetPulseRef = useRef({
       const v = (mag[Math.max(0, Math.min(binCount - 1, bin))] ?? 0) / 255;
       const vv = Math.pow(v, 1.6);
 
-      const bh = vv * (h * 0.88);
+      const bh = vv * (h * 0.88) * a;
       const y = h - bh;
 
       const barWidth = Math.max(barThickness, barW - 2);
@@ -448,7 +476,9 @@ const onsetPulseRef = useRef({
     try {
       const list = await navigator.mediaDevices.enumerateDevices();
       setDevices(list.filter((d) => d.kind === "audioinput"));
-    } catch {}
+    } catch (e) {
+      if (process.env.NODE_ENV !== "production") console.warn("[AudioController] refreshDevices", e);
+    }
   }, []);
 
   useEffect(() => {
@@ -484,7 +514,9 @@ const onsetPulseRef = useRef({
       analysisGainRef.current?.disconnect();
       lightInputTrimGainRef.current?.disconnect();
       lightAgcGainRef.current?.disconnect();
-    } catch {}
+    } catch (e) {
+      if (process.env.NODE_ENV !== "production") console.warn("[AudioController] teardownSource disconnect", e);
+    }
     sourceNodeRef.current = null;
 
     const ms = mediaStreamRef.current;
@@ -493,7 +525,9 @@ const onsetPulseRef = useRef({
 
     try {
       audioElRef.current?.pause();
-    } catch {}
+    } catch (e) {
+      if (process.env.NODE_ENV !== "production") console.warn("[AudioController] teardownSource pause", e);
+    }
 
     // reset adaptive trackers
     rmsPeakRef.current = 0.01; // Start lower to allow more headroom
@@ -502,9 +536,34 @@ const onsetPulseRef = useRef({
     fluxPeakAutoRef.current = 0;
     onsetHoldRef.current = { t: 0, low: 0, high: 0 };
 
+    uiSpectrumFadeTargetRef.current = 0;
     setRunning(false);
     onPlayState?.(false);
-  }, [onPlayState]);
+
+    if (uiFadeRafRef.current == null) {
+      const FADE_TAU = 0.25;
+      let lastTime = performance.now();
+      const step = () => {
+        const now = performance.now();
+        const dt = Math.min(0.1, (now - lastTime) / 1000);
+        lastTime = now;
+        uiFadeRef.current = uiFadeRef.current * Math.exp(-dt / FADE_TAU);
+        if (selectedDeviceIdRef.current !== "worldData") {
+          const mag = freqDataHotRef.current;
+          const sr = lastSpectrumSampleRateRef.current;
+          const fft = lastSpectrumFftSizeRef.current;
+          if (mag != null && sr != null && fft != null) drawSpectrum(mag, sr, fft, uiFadeRef.current);
+        }
+        if (uiFadeRef.current > 0.001) {
+          uiFadeRafRef.current = requestAnimationFrame(step);
+        } else {
+          uiFadeRef.current = 0;
+          uiFadeRafRef.current = null;
+        }
+      };
+      uiFadeRafRef.current = requestAnimationFrame(step);
+    }
+  }, [onPlayState, drawSpectrum]);
 
   const buildGraphWithNode = useCallback(
     async (sourceNode: MediaStreamAudioSourceNode | MediaElementAudioSourceNode) => {
@@ -551,6 +610,8 @@ const onsetPulseRef = useRef({
       timeDataHotRef.current = new Float32Array(analyserHot.fftSize);
       freqDataHotRef.current = new Uint8Array(analyserHot.frequencyBinCount);
       prevMagHotRef.current = new Float32Array(analyserHot.frequencyBinCount);
+      prevMagLowHotRef.current = new Float32Array(analyserHot.frequencyBinCount);
+      prevMagHighHotRef.current = new Float32Array(analyserHot.frequencyBinCount);
 
       // Light analyser buffers (for lighting only, after AGC)
       timeDataLightRef.current = new Float32Array(analyserLight.fftSize);
@@ -588,9 +649,10 @@ const onsetPulseRef = useRef({
     const ctx = await ensureContext();
     if (ctx.state !== "running") await ctx.resume();
 
+    const deviceIdForMedia = selectedDeviceId === "worldData" ? undefined : selectedDeviceId;
     const constraints: MediaStreamConstraints = {
       audio: {
-        deviceId: selectedDeviceId && selectedDeviceId !== "default" ? { exact: selectedDeviceId } : undefined,
+        deviceId: deviceIdForMedia ? { exact: deviceIdForMedia } : undefined,
         echoCancellation: false,
         noiseSuppression: false,
         autoGainControl: false,
@@ -733,7 +795,7 @@ const onsetPulseRef = useRef({
     const freqLight = freqDataLightRef.current;
     const prevMagLight = prevMagLightRef.current;
 
-    if (!analyserHot || !analyserLight || !ctx || !timeHot || !freqHot || !prevMagHot || !timeLight || !freqLight || !prevMagLight) {
+    if (!analyserHot || !analyserLight || !ctx || !timeHot || !freqHot || !prevMagHot || !prevMagLowHotRef.current || !prevMagHighHotRef.current || !timeLight || !freqLight || !prevMagLight) {
       rafRef.current = requestAnimationFrame(tick);
       return;
     }
@@ -744,6 +806,11 @@ const onsetPulseRef = useRef({
     // Clamp dt to prevent huge jumps when tab resumes (max 0.1 seconds)
     // This prevents AGC gain spikes and state jumps when tab is hidden for a while
     const dt = Math.max(0.001, Math.min(0.1, (now - prevTs) / 1000));
+
+    const tau = 0.25;
+    const alpha = 1 - Math.exp(-dt / tau);
+    const target = isRunningRef.current ? 1 : uiSpectrumFadeTargetRef.current;
+    uiSpectrumFadeRef.current = uiSpectrumFadeRef.current + (target - uiSpectrumFadeRef.current) * alpha;
 
     // Read from hot analyser (for parameters/avatar)
     // Type assertion needed for TypeScript strictness (ArrayBufferLike vs ArrayBuffer)
@@ -780,11 +847,21 @@ const onsetPulseRef = useRef({
       lightAgcGain.gain.value = lightAgcGainCurrentRef.current;
     }
 
-    // ✅ spectrum draw throttled (use hot analyser for UI)
+    // Spectrum: only draw audio when NOT World Data. In World Data mode only DebugPanel is shown.
     const SPECTRUM_FPS = 30;
     if (now - lastSpectrumDrawRef.current >= 1000 / SPECTRUM_FPS) {
       lastSpectrumDrawRef.current = now;
-      drawSpectrum(freqHot, ctx.sampleRate, analyserHot.fftSize);
+      if (selectedDeviceIdRef.current !== "worldData") {
+        lastSpectrumSampleRateRef.current = ctx.sampleRate;
+        lastSpectrumFftSizeRef.current = analyserHot.fftSize;
+        drawSpectrum(freqHot, ctx.sampleRate, analyserHot.fftSize, uiSpectrumFadeRef.current);
+      } else {
+        const canvas = spectrumCanvasRef.current;
+        if (canvas) {
+          const ctx = canvas.getContext("2d");
+          if (ctx) ctx.clearRect(0, 0, canvas.width, canvas.height);
+        }
+      }
     }
 
     const sr = ctx.sampleRate;
@@ -833,40 +910,37 @@ const onsetPulseRef = useRef({
     fluxPeakRef.current = Math.max(fluxTransientHot, fluxPeakRef.current * Math.exp(-dt / Math.max(0.001, peakTc)));
     const fluxNormHot = fluxPeakRef.current > 1e-6 ? clamp01(fluxTransientHot / Math.max(fluxPeakRef.current, 0.01)) : clamp01(fluxTransientHot * 10); // Fallback scaling if peak too small
 
-    // band flux for onsets – use separate prev buffers
+    // band flux for onsets – use separate prev buffers (refs to avoid per-frame allocation)
     const low0 = hzToBin(bands.low.minHz, sr, fftSize);
     const low1 = hzToBin(bands.low.maxHz, sr, fftSize);
     const hi0 = hzToBin(bands.high.minHz, sr, fftSize);
     const hi1 = hzToBin(bands.high.maxHz, sr, fftSize);
 
-    const anyTick = tick as any;
-    if (!anyTick._prevLow) anyTick._prevLow = new Float32Array(freqHot.length);
-    if (!anyTick._prevHigh) anyTick._prevHigh = new Float32Array(freqHot.length);
-    const prevLow = anyTick._prevLow as Float32Array;
-    const prevHigh = anyTick._prevHigh as Float32Array;
+    const prevLow = prevMagLowHotRef.current!;
+    const prevHigh = prevMagHighHotRef.current!;
 
     const rawFluxLowHot = computeSpectralFlux(freqHot, prevLow, low0, low1);
     const rawFluxHighHot = computeSpectralFlux(freqHot, prevHigh, hi0, hi1);
 
     const fT = AUDIO_TUNING.features;
 
-    // HOT features: Use raw values with minimal normalization (gain-sensitive)
-    const nextUnsmoothedHot: AudioFeatures = {
-      rms: shapeFeature(rmsHot, fT.rms),
-      low: shapeFeature(lowRawHot, fT.low),
-      mid: shapeFeature(midRawHot, fT.mid),
-      high: shapeFeature(highRawHot, fT.high),
-      centroid: shapeFeature(centroidRawHot, fT.centroid, "centroid"),
-      spread: shapeFeature(spreadRawHot, fT.spread),
-      flux: shapeFeature(fluxNormHot, fT.flux, "flux"),
-      onset: 0,
-      onsetLow: 0,
-      onsetHigh: 0,
-      zcr: shapeFeature(zcrRawHot, fT.zcr),
-      envelope: shapeFeature(envRawHot, fT.envelope),
+    // HOT features: compute shaped values and smooth in-place into featStateRef (no per-frame object allocation)
+    const cur = featStateRef.current;
+    const smoothOne = (key: keyof AudioFeatures, t: FeatureTuning | null, v: number) => {
+      if (!t) {
+        cur[key] = clamp01(v) as number;
+        return;
+      }
+      (cur as Record<keyof AudioFeatures, number>)[key] = clamp01(arSmooth(cur[key] as number, v, dt, t.attackHz, t.releaseHz));
     };
 
-    // ✅ legacy onset config (safe fallback if undefined)
+    smoothOne("rms", fT.rms, shapeFeature(rmsHot, fT.rms));
+    smoothOne("low", fT.low, shapeFeature(lowRawHot, fT.low));
+    smoothOne("mid", fT.mid, shapeFeature(midRawHot, fT.mid));
+    smoothOne("high", fT.high, shapeFeature(highRawHot, fT.high));
+    smoothOne("centroid", fT.centroid, shapeFeature(centroidRawHot, fT.centroid, "centroid"));
+    smoothOne("spread", fT.spread, shapeFeature(spreadRawHot, fT.spread));
+    smoothOne("flux", fT.flux, shapeFeature(fluxNormHot, fT.flux, "flux"));
     const legacy = AUDIO_TUNING.features.legacyOnset ?? {
       onset: {
         fluxGain: 8.0,
@@ -938,40 +1012,12 @@ const onsetPulseRef = useRef({
     if (now < hold.low) onsetLowBin = 1;
     if (now < hold.high) onsetHighBin = 1;
 
-    nextUnsmoothedHot.onset = onsetBin;
-    nextUnsmoothedHot.onsetLow = onsetLowBin;
-    nextUnsmoothedHot.onsetHigh = onsetHighBin;
-
-    // smoothing stage (keep) - HOT features
-    const prevF = featStateRef.current;
-    const smoothedHot: AudioFeatures = { ...prevF };
-
-    const smoothOne = (key: keyof AudioFeatures, t: FeatureTuning | null, v: number) => {
-      if (!t) {
-        smoothedHot[key] = clamp01(v);
-        return;
-      }
-      smoothedHot[key] = clamp01(arSmooth(prevF[key] as number, v, dt, t.attackHz, t.releaseHz));
-    };
-
-    smoothOne("rms", fT.rms, nextUnsmoothedHot.rms);
-    smoothOne("low", fT.low, nextUnsmoothedHot.low);
-    smoothOne("mid", fT.mid, nextUnsmoothedHot.mid);
-    smoothOne("high", fT.high, nextUnsmoothedHot.high);
-    smoothOne("centroid", fT.centroid, nextUnsmoothedHot.centroid);
-    smoothOne("spread", fT.spread, nextUnsmoothedHot.spread);
-    smoothOne("flux", fT.flux, nextUnsmoothedHot.flux);
-
-// ✅ DO NOT smooth pulse-based onsets (keeps hard edges for triggering)
-smoothedHot.onset = nextUnsmoothedHot.onset;
-smoothedHot.onsetLow = nextUnsmoothedHot.onsetLow;
-smoothedHot.onsetHigh = nextUnsmoothedHot.onsetHigh;
-
-
-    smoothOne("zcr", fT.zcr, nextUnsmoothedHot.zcr);
-    smoothOne("envelope", fT.envelope, nextUnsmoothedHot.envelope);
-
-    featStateRef.current = smoothedHot;
+    // Write pulse-based onsets directly (no smoothing); then smooth zcr/envelope in-place
+    cur.onset = onsetBin;
+    cur.onsetLow = onsetLowBin;
+    cur.onsetHigh = onsetHighBin;
+    smoothOne("zcr", fT.zcr, shapeFeature(zcrRawHot, fT.zcr));
+    smoothOne("envelope", fT.envelope, shapeFeature(envRawHot, fT.envelope));
 
     // ============================================================================
     // Compute LIGHTING features (from analyserLight, after AGC, for lighting only)
@@ -1073,7 +1119,7 @@ smoothedHot.onsetHigh = nextUnsmoothedHot.onsetHigh;
             high: highLight,
             flux: fluxLight,
             centroid: centroidLight,
-            onsetRate: (smoothedHot.onsetLow + smoothedHot.onsetHigh) * 10.0, // Approximate pulses/sec
+            onsetRate: (featStateRef.current.onsetLow + featStateRef.current.onsetHigh) * 10.0, // Approximate pulses/sec
           };
           
           // Run slow brain inference
@@ -1087,18 +1133,27 @@ smoothedHot.onsetHigh = nextUnsmoothedHot.onsetHigh;
     // Debug logging (throttled to ~500ms)
     if (DEBUG_AUDIO && isRunningRef.current && now - lastDebugLogRef.current >= 500) {
       lastDebugLogRef.current = now;
-      console.log(`[AUDIO] gain=${analysisGainUI.toFixed(2)} | HOT: rms=${smoothedHot.rms.toFixed(3)} flux=${smoothedHot.flux.toFixed(3)} | LIGHT: rms=${rawLighting?.rmsRaw.toFixed(3) ?? 'N/A'} flux=${rawLighting?.fluxRaw.toFixed(3) ?? 'N/A'} agcGain=${lightAgcGainCurrentRef.current.toFixed(2)}`);
+      const hot = featStateRef.current;
+      console.log(`[AUDIO] gain=${analysisGainUI.toFixed(2)} | HOT: rms=${hot.rms.toFixed(3)} flux=${hot.flux.toFixed(3)} | LIGHT: rms=${rawLighting?.rmsRaw.toFixed(3) ?? 'N/A'} flux=${rawLighting?.fluxRaw.toFixed(3) ?? 'N/A'} agcGain=${lightAgcGainCurrentRef.current.toFixed(2)}`);
     }
 
     // Call onFeatures with hot features (for parameters/avatar), lighting features (for lighting only), and AI features (for slow macro control)
-    // Pipeline A (avatar): smoothedHot features from analyserHot (after analysisGain)
+    // When World Data: world tick drives params/avatar/triggers; we still pass rawLighting so "react to audio" lighting keeps working
+    // Pipeline A (avatar): featStateRef.current from analyserHot (after analysisGain)
     // Pipeline B (lighting): rawLighting features from analyserLight (after inputTrim + AGC)
     // Slow AI Brain: aiFeaturesRef.current (updated every updateIntervalMs)
-    if (isRunningRef.current) onFeatures(smoothedHot, analysisGainUI, undefined, rawLighting);
+    if (isRunningRef.current) {
+      if (selectedDeviceIdRef.current !== "worldData") {
+        onFeaturesRef.current?.(featStateRef.current, analysisGainUI, undefined, rawLighting);
+      } else {
+        // World Data: send lighting-only (raw + f for LOW/MID/HIGH) – parent will skip params/avatar/triggers
+        onFeaturesRef.current?.(featStateRef.current, analysisGainUI, undefined, rawLighting, aiFeaturesRef.current ?? undefined);
+      }
+    }
 
 
     rafRef.current = requestAnimationFrame(tick);
-  }, [bands, analyserCfg, computeBandEnergy, computeCentroidSpread, computeSpectralFlux, drawSpectrum, onFeatures]);
+  }, [bands, analyserCfg, computeBandEnergy, computeCentroidSpread, computeSpectralFlux, drawSpectrum]);
 
   const start = useCallback(async () => {
     try {
@@ -1113,6 +1168,12 @@ smoothedHot.onsetHigh = nextUnsmoothedHot.onsetHigh;
       // This prevents AGC gain spikes and state jumps
       lastTsRef.current = performance.now();
       isRunningRef.current = true;
+      uiSpectrumFadeTargetRef.current = 1;
+      uiFadeRef.current = 1;
+      if (uiFadeRafRef.current != null) {
+        cancelAnimationFrame(uiFadeRafRef.current);
+        uiFadeRafRef.current = null;
+      }
       setRunning(true);
       onPlayState?.(true);
 
@@ -1140,10 +1201,14 @@ smoothedHot.onsetHigh = nextUnsmoothedHot.onsetHigh;
         lightInputTrimGainRef.current?.disconnect();
         lightAgcGainRef.current?.disconnect();
         analysisGainRef.current?.disconnect();
-      } catch {}
+      } catch (e) {
+        if (process.env.NODE_ENV !== "production") console.warn("[AudioController] unmount disconnect", e);
+      }
       try {
         ctxRef.current?.close();
-      } catch {}
+      } catch (e) {
+        if (process.env.NODE_ENV !== "production") console.warn("[AudioController] unmount ctx.close", e);
+      }
       ctxRef.current = null;
       sourceNodeRef.current = null;
       analyserHotRef.current = null;
@@ -1162,28 +1227,44 @@ smoothedHot.onsetHigh = nextUnsmoothedHot.onsetHigh;
     }));
   }, [devices]);
 
+  const selectedLabel =
+    selectedDeviceId === "worldData"
+      ? "World Data"
+      : deviceOptions.find((d) => d.id === selectedDeviceId)?.label ?? selectedDeviceId;
+
   return (
-    <div style={{ display: "grid", gap: 8 }}>
+    <div style={{ display: "grid", gap: 8, paddingTop: 15, paddingBottom: 15, paddingLeft: 10, paddingRight: 10 }}>
+      <div style={{ fontWeight: 200, fontSize: 14, textAlign: "center", opacity: 0.9, marginBottom: 6, flexShrink: 0, color: "rgba(224, 224, 224, 1)" }}>
+        {selectedLabel}
+      </div>
       <audio ref={audioElRef} src={demoUrl} preload="auto" />
 
-      {/* ✅ Spectrum */}
+      {/* Spectrum: waveform always; World Data = DebugPanel inside this container only */}
       <div
         ref={spectrumWrapRef}
         className="ui-waveform"
         style={{
-          height: 130,
+          height: 160,
           borderRadius: "var(--ui-radius, 12px)",
           border: "1px solid var(--wf-border, rgba(255,255,255,0.10))",
           background: "var(--wf-bg, rgba(255,255,255,0.03))",
           overflow: "hidden",
+          position: "relative",
         }}
       >
         <canvas ref={spectrumCanvasRef} style={{ width: "100%", height: "100%", display: "block" }} />
+        {selectedDeviceId === "worldData" && (
+          <div style={{ position: "absolute", inset: 0, overflow: "auto" }}>
+            <DebugPanel docked parameterValues={worldDataParameterValues} />
+          </div>
+        )}
       </div>
 
       <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
         <div className="audio-controls-row" style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "nowrap" }}>
           <button
+            type="button"
+            disabled={false}
             onClick={async () => {
               if (running) await stop();
               else await start();
@@ -1199,6 +1280,7 @@ smoothedHot.onsetHigh = nextUnsmoothedHot.onsetHigh;
               fontSize: 12,
               minWidth: 90,
               flexShrink: 0,
+              pointerEvents: "auto",
             }}
           >
             {running ? "Stop" : "Start"}
@@ -1209,7 +1291,11 @@ smoothedHot.onsetHigh = nextUnsmoothedHot.onsetHigh;
             <div style={{ minWidth: 200, flexShrink: 0 }}>
               <select
                 value={selectedDeviceId}
-                onChange={(e) => setSelectedDeviceId(e.target.value)}
+                onChange={(e) => {
+                  const id = e.target.value;
+                  setSelectedDeviceId(id);
+                  onInputChange?.(id);
+                }}
                 disabled={running}
                 style={{
                   width: "100%",
@@ -1223,7 +1309,7 @@ smoothedHot.onsetHigh = nextUnsmoothedHot.onsetHigh;
                   outline: "none",
                 }}
               >
-                <option value="default">default</option>
+                <option value="worldData">World Data</option>
                 {deviceOptions.map((d) => (
                   <option key={d.id} value={d.id}>
                     {d.label}

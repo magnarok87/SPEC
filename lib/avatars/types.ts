@@ -55,4 +55,11 @@ export type AvatarProfile = {
    * (valgfritt) komplette morph keys-lista for modellen (nyttig for tuning/debug)
    */
   morphKeys?: string[];
+
+  /**
+   * Macro-morphs: én kontroll som styrer flere shape keys (erstatning for Blender Drivers).
+   * Nøkkel = makro-navn (brukes i UI/routing); verdi = liste over { key, weight?, max? }.
+   * max per target overstyrer morphConfig – nødvendig for targets som ikke har egen morphConfig.
+   */
+  macroMorphs?: Record<string, Array<{ key: string; weight?: number; max?: number }>>;
 };

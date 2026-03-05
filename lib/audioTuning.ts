@@ -148,7 +148,7 @@ export const AUDIO_TUNING: AudioTuning = {
   features: {
     rms: { gain: 2.0, threshold: 0.0, knee: 0.0, curve: 0.8, attackHz: 0.6, releaseHz: 0.6 }, // Reduced gain since we now have headroom in normalization
 
-    low: { gain: 1.1, threshold: 0.4, knee: 0.0, curve: 10.0, attackHz: 10.0, releaseHz: 1 },
+    low: { gain: 1.2, threshold: 0.4, knee: 0.0, curve: 10.0, attackHz: 10.0, releaseHz: 1 },
     mid: { gain: 1.2, threshold: 0.3, knee: 2.0, curve: 5.0, attackHz: 10, releaseHz: 1 },
     high: { gain: 1.6, threshold: 0.2, knee: 3.0, curve: 2.0, attackHz: 10, releaseHz: 5 },
 
@@ -492,19 +492,19 @@ export function computeUiParameters(
   uiParamSettings: ParameterSettingsMap,
   nowMs: number,
   dtSec: number,
-  lightingIntensity?: number // Optional: lighting Intensity for HIG (High Intensity Gate)
+  lightingIntensity?: number, // Optional: lighting Intensity for HIG (High Intensity Gate)
+  isWorldData?: boolean // When true: Kick=onsetHigh (Atmosphere), Density=spread (Cybermap) - direct source mapping
 ): Record<ParameterId, number> {
-  // Update density counter: count onsets over rolling window (1.5 seconds)
+  // Update density counter: count onsets over rolling window (1.5 seconds) - only for audio mode
   const WINDOW_MS = 1000;
   const validTimes = densityOnsetTimes.filter((t) => nowMs - t <= WINDOW_MS);
-  
-  // Detect new onsets and add to counter
-  const beat = rawFeatures.onsetLow || rawFeatures.onsetHigh || rawFeatures.onset || 0;
-  if (beat > 0.5 && nowMs - lastDensityUpdate > 80) {
-    validTimes.push(nowMs);
-    lastDensityUpdate = nowMs;
+  if (!isWorldData) {
+    const beat = rawFeatures.onsetLow || rawFeatures.onsetHigh || rawFeatures.onset || 0;
+    if (beat > 0.5 && nowMs - lastDensityUpdate > 80) {
+      validTimes.push(nowMs);
+      lastDensityUpdate = nowMs;
+    }
   }
-  
   densityOnsetTimes = validTimes;
   const densityCounter = validTimes.length;
   
@@ -534,12 +534,19 @@ export function computeUiParameters(
   ]);
   
   for (const paramId of PARAMETER_IDS) {
-    // Get raw value from audio features
-    const rawValue = PARAMETER_TO_FEATURE[paramId](rawFeatures, densityCounter);
+    // Get raw value from audio features (World Data: use direct source mapping for Kick/Density)
+    let rawValue: number;
+    if (isWorldData && paramId === "Kick") {
+      rawValue = rawFeatures.onsetHigh ?? 0; // Atmosphere
+    } else if (isWorldData && paramId === "Density") {
+      rawValue = rawFeatures.spread ?? 0; // Cybermap
+    } else {
+      rawValue = PARAMETER_TO_FEATURE[paramId](rawFeatures, densityCounter);
+    }
     
     // Apply parameter-specific gain multiplier (easy to tweak)
-    // NOTE: This gain is applied BEFORE mapping layer
-    const gain = PARAMETER_GAIN[paramId] ?? 1.0;
+    // NOTE: World Data – bruk gain 1.0 så kildedata ikkje blir forstørra og låst (f.eks. 0.35*2.5=0.875)
+    const gain = isWorldData ? 1.0 : (PARAMETER_GAIN[paramId] ?? 1.0);
     let raw = clamp01(rawValue * gain);
     
     // Apply mapping layer: RAW -> MAPPED

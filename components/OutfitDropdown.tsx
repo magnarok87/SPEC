@@ -30,14 +30,11 @@ export default function OutfitDropdown({ options, valueById, onToggle, onSelectA
       : `${enabledCount}/${options.length} enabled`;
 
   return (
-    <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-      <div style={{ fontWeight: 700, fontSize: 12, opacity: 0.9 }}>Outfit</div>
-
-      <details
-        open={open}
-        onToggle={(e) => setOpen((e.currentTarget as HTMLDetailsElement).open)}
-        style={{ width: "100%", boxSizing: "border-box" }}
-      >
+    <details
+      open={open}
+      onToggle={(e) => setOpen((e.currentTarget as HTMLDetailsElement).open)}
+      style={{ width: "100%", boxSizing: "border-box" }}
+    >
         <summary
           style={{
             width: "100%",
@@ -52,15 +49,14 @@ export default function OutfitDropdown({ options, valueById, onToggle, onSelectA
             cursor: "pointer",
             userSelect: "none",
             listStyle: "none",
-            display: "block",
-            boxSizing: "border-box",
             display: "flex",
             alignItems: "center",
             justifyContent: "space-between",
             gap: 10,
+            boxSizing: "border-box",
           }}
         >
-          <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{summaryText}</span>
+          <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", fontSize: 11 }}>{summaryText}</span>
           <span
             aria-hidden="true"
             style={{
@@ -85,7 +81,7 @@ export default function OutfitDropdown({ options, valueById, onToggle, onSelectA
             background: "rgba(0,0,0,0.35)",
             backdropFilter: "blur(10px)",
             WebkitBackdropFilter: "blur(10px)",
-            maxHeight: 220,
+            maxHeight: 240,
             overflowY: "auto",
             boxSizing: "border-box",
           }}
@@ -101,7 +97,7 @@ export default function OutfitDropdown({ options, valueById, onToggle, onSelectA
             </div>
           ) : (
             <>
-              <div style={{ display: "flex", gap: 8, justifyContent: "space-between", alignItems: "center" }}>
+              <div style={{ display: "flex", gap: 8, justifyContent: "space-between", alignItems: "center", marginBottom: 6, border: "none" }}>
                 <button
                   onClick={(e) => {
                     e.preventDefault();
@@ -109,14 +105,16 @@ export default function OutfitDropdown({ options, valueById, onToggle, onSelectA
                     onSelectAll?.();
                   }}
                   style={{
-                    fontSize: 10,
-                    padding: "4px 8px",
-                    borderRadius: 8,
-                    border: "1px solid rgba(255,255,255,0.18)",
-                    background: "rgba(255,255,255,0.06)",
+                    fontSize: 11,
+                    padding: "6px 8px",
+                    borderRadius: 10,
+                    border: "none",
+                    background: "rgba(255,255,255,0.03)",
                     color: "white",
                     cursor: "pointer",
                     fontFamily: "monospace",
+                    fontWeight: 200,
+                    opacity: 0.92,
                   }}
                 >
                   Select all
@@ -129,48 +127,54 @@ export default function OutfitDropdown({ options, valueById, onToggle, onSelectA
                     onClear?.();
                   }}
                   style={{
-                    fontSize: 10,
-                    padding: "4px 8px",
-                    borderRadius: 8,
-                    border: "1px solid rgba(255,255,255,0.18)",
-                    background: "rgba(255,255,255,0.06)",
+                    fontSize: 11,
+                    padding: "6px 8px",
+                    borderRadius: 10,
+                    border: "none",
+                    background: "rgba(255,255,255,0.03)",
                     color: "white",
                     cursor: "pointer",
                     fontFamily: "monospace",
+                    fontWeight: 200,
+                    opacity: 0.92,
                   }}
                 >
                   Clear
                 </button>
               </div>
 
-              <div style={{ height: 1, background: "rgba(255,255,255,0.08)", margin: "10px 0" }} />
-
               <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
                 {options.map((opt) => {
                   const checked = !!valueById[opt.id];
                   return (
-                    <label
+                    <button
                       key={opt.id}
+                      type="button"
+                      onClick={(e) => {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        onToggle(opt.id);
+                      }}
                       style={{
+                        textAlign: "left",
                         display: "flex",
                         alignItems: "center",
-                        gap: 8,
+                        justifyContent: "space-between",
+                        gap: 10,
                         padding: "6px 8px",
                         borderRadius: 10,
                         border: "1px solid rgba(255,255,255,0.08)",
                         background: checked ? "rgba(255,78,66,0.12)" : "rgba(255,255,255,0.03)",
+                        color: "white",
                         cursor: "pointer",
-                        userSelect: "none",
+                        fontFamily: "monospace",
+                        fontSize: 11,
+                        opacity: checked ? 1 : 0.92,
                       }}
                     >
-                      <input
-                        type="checkbox"
-                        checked={checked}
-                        onChange={() => onToggle(opt.id)}
-                        style={{ accentColor: "rgb(255,78,66)" }}
-                      />
-                      <span style={{ fontFamily: "monospace", fontSize: 11, opacity: 0.92 }}>{opt.displayName}</span>
-                    </label>
+                      <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", fontSize: 11 }}>{opt.displayName}</span>
+                      <span style={{ opacity: checked ? 0.85 : 0, fontSize: 12, lineHeight: "12px" }}>✓</span>
+                    </button>
                   );
                 })}
               </div>
@@ -178,7 +182,6 @@ export default function OutfitDropdown({ options, valueById, onToggle, onSelectA
           )}
         </div>
       </details>
-    </div>
   );
 }
 

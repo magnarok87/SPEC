@@ -15,8 +15,8 @@ export default function RootLayout({
   children: React.ReactNode;
 }) {
   return (
-    <html lang="en">
-      <body className="ui-style-base">
+    <html lang="en" style={{ background: "#000000" }}>
+      <body className="ui-style-future" style={{ background: "#000000" }}>
         {children}
       </body>
     </html>

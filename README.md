@@ -13,18 +13,18 @@ This is a [Next.js](https://nextjs.org) project bootstrapped with [`create-next-
 - Safety resets and error handling
 - Model loading error recovery
 
-**Files preserved:**
-- `lib/Wiggle_GOLDEN.ts`
-- `components/RendererCanvas_GOLDEN.tsx`
-- `app/play/page_GOLDEN.tsx`
-- `app/api/models/route_GOLDEN.ts`
+**Files preserved in `_archive/`:**
+- `_archive/Wiggle_GOLDEN.ts`
+- `_archive/RendererCanvas_GOLDEN.tsx`
+- `_archive/page_GOLDEN.tsx`
+- `_archive/route_GOLDEN.ts`
 
 **To restore golden state:**
 ```bash
-cp lib/Wiggle_GOLDEN.ts lib/Wiggle.ts
-cp components/RendererCanvas_GOLDEN.tsx components/RendererCanvas.tsx
-cp app/play/page_GOLDEN.tsx app/play/page.tsx
-cp app/api/models/route_GOLDEN.ts app/api/models/route.ts
+cp _archive/Wiggle_GOLDEN.ts lib/Wiggle.ts
+cp _archive/RendererCanvas_GOLDEN.tsx components/RendererCanvas.tsx
+cp _archive/page_GOLDEN.tsx app/play/page.tsx
+cp _archive/route_GOLDEN.ts app/api/models/route.ts
 ```
 
 ## Getting Started

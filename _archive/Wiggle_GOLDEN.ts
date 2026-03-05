@@ -1,5 +1,10 @@
 import * as THREE from "three";
 
+// Debug logging gate: only log when explicitly enabled via localStorage
+const DEV_LOGS = typeof window !== "undefined" && 
+  process.env.NODE_ENV !== "production" && 
+  localStorage.getItem("spec:debug") === "1";
+
 // ============================================================================
 // TYPES
 // ============================================================================
@@ -263,6 +268,7 @@ export function createWiggleController(options?: WiggleParams): WiggleController
     parentBone = skeleton.getBoneByName(parentName) || null;
     
     if (!boneL || !boneR) {
+      // Critical warning - always log
       console.warn('[Wiggle] Breast bones not found:', {
         boneL: boneNames[0],
         boneR: boneNames[1],
@@ -272,7 +278,7 @@ export function createWiggleController(options?: WiggleParams): WiggleController
       return;
     }
     
-    if (!parentBone) {
+    if (!parentBone && DEV_LOGS) {
       console.warn('[Wiggle] Breast parent bone not found:', parentName);
     }
     
@@ -283,7 +289,7 @@ export function createWiggleController(options?: WiggleParams): WiggleController
       butParentBone = skeleton.getBoneByName(buttParentName) || null;
       
       if (!butLeft || !butRight) {
-        if (process.env.NODE_ENV !== 'production') {
+        if (DEV_LOGS) {
           console.warn('[Wiggle] Butt bones not found (will skip):', {
             butLeft: buttBoneNames[0],
             butRight: buttBoneNames[1],
@@ -296,7 +302,7 @@ export function createWiggleController(options?: WiggleParams): WiggleController
         butRight = null;
         butParentBone = null;
       } else if (!butParentBone) {
-        if (process.env.NODE_ENV !== 'production') {
+        if (DEV_LOGS) {
           console.warn('[Wiggle] Butt parent bone not found (will skip):', buttParentName);
         }
         butLeft = null;
@@ -328,7 +334,7 @@ export function createWiggleController(options?: WiggleParams): WiggleController
     hasPrevFrame = false;
     frameCount = 0;
     
-    if (process.env.NODE_ENV !== 'production') {
+    if (DEV_LOGS) {
       console.log('[Wiggle] ✅ Attached:', {
         breastL: boneL.name,
         breastR: boneR.name,
@@ -350,9 +356,7 @@ export function createWiggleController(options?: WiggleParams): WiggleController
       resetHard();
     }
     
-    if (process.env.NODE_ENV !== 'production') {
-      console.log('[Wiggle] setEnabled:', enabled);
-    }
+    // Silent - no logging needed
   }
   
   function setParams(params: WiggleParams): void {
@@ -435,9 +439,7 @@ export function createWiggleController(options?: WiggleParams): WiggleController
         boneR.position.copy(restBaseLocalPosR);
         boneR.quaternion.copy(restBaseLocalQuatR);
       } catch (e) {
-        if (process.env.NODE_ENV !== 'production') {
-          console.warn('[Wiggle] Error in resetHard (breast):', e);
-        }
+        // Silent error handling
       }
     }
     
@@ -449,9 +451,7 @@ export function createWiggleController(options?: WiggleParams): WiggleController
         butRight.position.copy(restBaseLocalPosButRight);
         butRight.quaternion.copy(restBaseLocalQuatButRight);
       } catch (e) {
-        if (process.env.NODE_ENV !== 'production') {
-          console.warn('[Wiggle] Error in resetHard (butt):', e);
-        }
+        // Silent error handling
       }
     }
   }
@@ -474,9 +474,7 @@ export function createWiggleController(options?: WiggleParams): WiggleController
       }
       
       if (!Number.isFinite(dt) || dt <= 0 || dt > 1) {
-        if (process.env.NODE_ENV !== 'production') {
-          console.warn('[Wiggle] Invalid dt:', dt);
-        }
+        // Silent - skip invalid dt
         return;
       }
       
@@ -495,9 +493,7 @@ export function createWiggleController(options?: WiggleParams): WiggleController
           boneL.position.sub(lastAppliedOffsetLocalL);
           boneR.position.sub(lastAppliedOffsetLocalR);
         } catch (e) {
-          if (process.env.NODE_ENV !== 'production') {
-            console.warn('[Wiggle] Error undoing last offset (breast):', e);
-          }
+          // Silent error handling
         }
       }
       
@@ -507,9 +503,7 @@ export function createWiggleController(options?: WiggleParams): WiggleController
           butLeft.position.sub(lastAppliedOffsetLocalButLeft);
           butRight.position.sub(lastAppliedOffsetLocalButRight);
         } catch (e) {
-          if (process.env.NODE_ENV !== 'production') {
-            console.warn('[Wiggle] Error undoing last offset (butt):', e);
-          }
+          // Silent error handling
         }
       }
       
@@ -858,17 +852,7 @@ export function createWiggleController(options?: WiggleParams): WiggleController
         }
         
         if (safetyResetL || safetyResetR || safetyResetButLeft || safetyResetButRight) {
-          if (process.env.NODE_ENV !== 'production' && frameCount % 120 === 0) {
-            console.warn('[Wiggle] Safety reset triggered:', {
-              safetyResetL,
-              safetyResetR,
-              safetyResetButLeft,
-              safetyResetButRight,
-              distFromAnimPoseL,
-              distFromAnimPoseR,
-              threshold: safetyThreshold,
-            });
-          }
+          // Silent safety reset - no logging (prevents spam)
           
           // Breast safety resets
           if (safetyResetL) {
@@ -937,50 +921,12 @@ export function createWiggleController(options?: WiggleParams): WiggleController
           lastAppliedOffsetLocalButRight.copy(currentOffsetLocalButRight);
         }
         
-        // Debug logging (throttled)
-        if (process.env.NODE_ENV !== 'production' && frameCount % 120 === 0) {
-          const finalPosL = boneL.position.clone();
-          const finalPosR = boneR.position.clone();
-          const appliedOffsetL = finalPosL.clone().sub(animPoseLocalPosL);
-          const appliedOffsetR = finalPosR.clone().sub(animPoseLocalPosR);
-          
-          const targetOffsetMagL = tempTargetOffsetLocalL.length();
-          const currentOffsetMagL = currentOffsetLocalL.length();
-          const appliedOffsetMagL = appliedOffsetL.length();
-          const effectiveMaxOffset = getEffectiveMaxOffset();
-          
-          console.log('[Wiggle] Active (every 120 frames):', {
-            enabled: true,
-            mode,
-            wigglePct,
-            effectiveSensitivity: getEffectiveSensitivity(),
-            effectiveMaxOffset,
-            spring: { stiffness, damping },
-            parentVelMag,
-            targetOffsetMagL,
-            currentOffsetMagL,
-            appliedOffsetMagL,
-            distFromAnimPoseL: appliedOffsetL.length(),
-            animPoseLocalPosL: animPoseLocalPosL.toArray(),
-            finalPosL: finalPosL.toArray(),
-            targetOffsetLocalL: tempTargetOffsetLocalL.toArray(),
-            currentOffsetLocalL: currentOffsetLocalL.toArray(),
-            appliedOffsetL: appliedOffsetL.toArray(),
-            match: appliedOffsetL.distanceTo(currentOffsetLocalL) < 0.0001,
-            parentName: boneL.parent?.name || 'none',
-            kpi: {
-              targetReached: currentOffsetMagL / Math.max(0.0001, targetOffsetMagL),
-              withinLimit: appliedOffsetMagL <= effectiveMaxOffset * 1.2,
-            },
-          });
-        }
+        // Debug logging removed for performance (use DEV_LOGS if needed)
         
         frameCount++;
         
       } catch (e) {
-        if (process.env.NODE_ENV !== 'production') {
-          console.warn('[Wiggle] Error applying offsets:', e);
-        }
+        // Silent error handling - prevent crashes
         // Fallback to animPose
         try {
           boneL.position.copy(animPoseLocalPosL);
@@ -1000,9 +946,7 @@ export function createWiggleController(options?: WiggleParams): WiggleController
       }
       
     } catch (error) {
-      if (process.env.NODE_ENV !== 'production') {
-        console.error('[Wiggle] Unexpected error:', error);
-      }
+      // Silent error handling - prevent crashes
     }
   }
   

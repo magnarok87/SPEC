@@ -5,9 +5,17 @@ import * as THREE from "three";
 import { GLTFLoader } from "three/addons/loaders/GLTFLoader.js";
 import type { GLTF } from "three/addons/loaders/GLTFLoader.js";
 import { OrbitControls } from "three/addons/controls/OrbitControls.js";
+import { EffectComposer } from "three/addons/postprocessing/EffectComposer.js";
+import { RenderPass } from "three/addons/postprocessing/RenderPass.js";
+import { UnrealBloomPass } from "three/addons/postprocessing/UnrealBloomPass.js";
 import { createWiggleController, type WiggleController } from "@/lib/Wiggle";
 
-// STEP 1: Debug - Track THREE instance identity
+// Debug logging gate: only log when explicitly enabled via localStorage
+const DEV_LOGS = typeof window !== "undefined" && 
+  process.env.NODE_ENV !== "production" && 
+  localStorage.getItem("spec:debug") === "1";
+
+// STEP 1: Debug - Track THREE instance identity (only in dev with debug flag)
 if (typeof window !== "undefined") {
   // Store the first THREE instance we encounter
   const globalKey = "__THREE_INSTANCE__";
@@ -15,29 +23,36 @@ if (typeof window !== "undefined") {
   
   if (!stored) {
     (globalThis as any)[globalKey] = THREE;
-    console.log("[RendererCanvas] ✅ First THREE instance registered:", {
-      revision: THREE.REVISION,
-      instanceId: THREE,
-      modulePath: "components/RendererCanvas.tsx -> three",
-    });
+    if (DEV_LOGS) {
+      console.log("[RendererCanvas] ✅ First THREE instance registered:", {
+        revision: THREE.REVISION,
+        instanceId: THREE,
+        modulePath: "components/RendererCanvas.tsx -> three",
+      });
+    }
   } else {
     const isSameInstance = THREE === stored;
-    console.warn("[RendererCanvas] ⚠️ Multiple THREE instances detected!", {
-      revision: THREE.REVISION,
-      storedRevision: stored.REVISION,
-      isSameInstance,
-      currentInstanceId: THREE,
-      storedInstanceId: stored,
-      modulePath: "components/RendererCanvas.tsx -> three",
-    });
+    if (DEV_LOGS) {
+      console.warn("[RendererCanvas] ⚠️ Multiple THREE instances detected!", {
+        revision: THREE.REVISION,
+        storedRevision: stored.REVISION,
+        isSameInstance,
+        currentInstanceId: THREE,
+        storedInstanceId: stored,
+        modulePath: "components/RendererCanvas.tsx -> three",
+      });
+    }
     
     if (!isSameInstance) {
+      // Critical error - always log
       console.error("[RendererCanvas] ❌ CRITICAL: Different THREE instances! This will break Wiggle and other bone-based libraries.");
     }
   }
 }
 import type { AudioFeatures } from "./AudioController";
 import { getAvatarById, getDefaultAvatar, AVATAR_REGISTRY } from "../lib/avatars/avatarRegistry";
+import { getProfile } from "../lib/avatars/profileRegistry";
+import type { AvatarProfile } from "../lib/avatars/types";
 import { 
   LIGHT_POSITIONS, 
   getTopLightPosition
@@ -66,6 +81,20 @@ const FEATURE_KEYS: FeatureKey[] = [
   "envelope",
 ];
 
+// Map FeatureKey to ParameterId (for ART mode lookup)
+const FEATURE_KEY_TO_PARAMETER_ID: Partial<Record<FeatureKey, string>> = {
+  rms: "Energy",
+  low: "LOW",
+  mid: "MID",
+  high: "HIGH",
+  onsetLow: "Beat",
+  onsetHigh: "Kick",
+  spread: "Density",
+  zcr: "Noise",
+  flux: "Motion",
+  centroid: "Brightness",
+};
+
 
 const REST_KEY = "__REST__";
 
@@ -89,6 +118,11 @@ type RendererCanvasProps = {
   morphIntensity?: Record<string, number>;
 
   featureToMorph?: Partial<Record<FeatureKey, string[]>>;
+  selectedMorphKeys?: string[]; // Flat list of all currently selected morph keys (for deselect detection)
+  deselectedEventId?: number; // Event ID that increments when morphs are deselected in UI
+  deselectedMorphKeys?: string[]; // Exact morph keys that were deselected (event payload)
+  selectedEventId?: number; // Event ID that increments when morphs are selected in UI
+  selectedMorphKeysFromEvent?: string[]; // Exact morph keys that were selected (event payload)
   featureGain?: Partial<Record<FeatureKey, number>>;
 
   disableDefaultRoutingWhenEmpty?: boolean;
@@ -113,6 +147,22 @@ type RendererCanvasProps = {
 
   // Wiggle strength (0-100%, replaces enableJiggle toggle)
   wigglePct?: number; // Default: 50 (median)
+  onRendererReady?: (renderer: THREE.WebGLRenderer, canvas: HTMLCanvasElement) => void; // Callback when renderer is ready
+  
+  // Parameter settings (for ART mode)
+  parameterSettings?: Partial<Record<string, { sensitivity: number; invert: boolean; HIG: boolean; art: boolean }>>;
+  
+  // Feature triggers (for ART mode) - pulse flags from PlayPage (same as LOOP/RANDOM use)
+  featureTriggers?: Partial<Record<FeatureKey, boolean>>;
+  /** When provided, used instead of featureTriggers prop to avoid re-renders (PlayPage updates ref every frame) */
+  featureTriggersRef?: React.MutableRefObject<Partial<Record<FeatureKey, boolean>> | undefined>;
+  
+  /** When true, avatar renders as wireframe only (one shared material, originals in mesh.userData.originalMaterial) */
+  wireframeEnabled?: boolean;
+  /** Camera preset: cam1=total, cam2=halvnær, cam3=nært forfra */
+  activeCam?: "cam1" | "cam2" | "cam3";
+  /** Increments on preset click; when it changes, camera resets to preset (allows free orbit after) */
+  presetClickToken?: number;
 };
 
 function clamp01(x: number) {
@@ -478,8 +528,94 @@ function applySnapshot(map: Map<THREE.Bone, BoneSnapshot>) {
   });
 }
 
+function getEyePupilMorphSlot(root: THREE.Object3D): { mesh: THREE.Mesh; index: number } | null {
+  let out: { mesh: THREE.Mesh; index: number } | null = null;
+  root.traverse((o) => {
+    if (out) return;
+    const anyO = o as any;
+    if (!anyO.isMesh && !anyO.isSkinnedMesh) return;
+    const mesh = o as THREE.Mesh;
+    const dict = (mesh as any).morphTargetDictionary;
+    if (!dict || dict["EYE_Pupil"] === undefined) return;
+    out = { mesh, index: dict["EYE_Pupil"] };
+  });
+  return out;
+}
+
+function getEyeRMaterial(root: THREE.Object3D): (THREE.MeshStandardMaterial & { emissive: THREE.Color; emissiveIntensity?: number }) | null {
+  let out: (THREE.MeshStandardMaterial & { emissive: THREE.Color; emissiveIntensity?: number }) | null = null;
+  root.traverse((o) => {
+    if (out) return;
+    const anyO = o as any;
+    if (!anyO.isMesh && !anyO.isSkinnedMesh) return;
+    const mesh = o as THREE.Mesh;
+    const matAny = (mesh as any).material;
+    const mats = Array.isArray(matAny) ? matAny : matAny ? [matAny] : [];
+    for (const m of mats) {
+      if (m && (m as any).name === "EYE_R" && (m as any).emissive) {
+        out = m as THREE.MeshStandardMaterial & { emissive: THREE.Color; emissiveIntensity?: number };
+        return;
+      }
+    }
+  });
+  return out;
+}
+
+let eyeGlowTSmoothed = 0;
+const EYE_GLOW_SMOOTH_ALPHA = 0.18;
+const PUPIL_MAX = 1.8;
+
+let glowSmoothed = 0;
+const GLOW_ATTACK = 18;
+const GLOW_RELEASE = 8;
+function smoothGlow(target: number, dt: number): number {
+  const speed = target > glowSmoothed ? GLOW_ATTACK : GLOW_RELEASE;
+  const a = 1 - Math.exp(-speed * dt);
+  glowSmoothed = glowSmoothed + a * (target - glowSmoothed);
+  return Math.max(0, Math.min(1, glowSmoothed));
+}
+
+function updateEyePupilGlow(root: THREE.Object3D | null, bloomPass?: { strength: number }, dt = 1 / 60): void {
+  if (!root) {
+    const g = smoothGlow(0, dt);
+    if (bloomPass) bloomPass.strength = g <= 0.02 ? 0 : g * 1.8;
+    return;
+  }
+  const slot = getEyePupilMorphSlot(root);
+  if (!slot || !slot.mesh.morphTargetInfluences) {
+    const g = smoothGlow(0, dt);
+    if (bloomPass) bloomPass.strength = g <= 0.02 ? 0 : g * 1.8;
+    return;
+  }
+  const raw = slot.mesh.morphTargetInfluences[slot.index] ?? 0;
+  const v = Math.max(0, Math.min(1, raw / PUPIL_MAX));
+  const mat = getEyeRMaterial(root);
+  if (!mat) {
+    if (bloomPass) bloomPass.strength = 0;
+    return;
+  }
+  const tTarget = v;
+  eyeGlowTSmoothed = Math.max(0, Math.min(1, eyeGlowTSmoothed + (tTarget - eyeGlowTSmoothed) * EYE_GLOW_SMOOTH_ALPHA));
+  const e = eyeGlowTSmoothed;
+  const i = Math.max(0, Math.min(1, e / 0.5));
+  const g = smoothGlow(e, dt);
+  if (g <= 0.02) {
+    mat.emissive.setRGB(0, 0, 0);
+    (mat as any).emissiveIntensity = 0;
+    if (bloomPass) bloomPass.strength = 0;
+    return;
+  }
+  (mat as any).toneMapped = false;
+  mat.emissive.setRGB(i, i * 0.25, 0);
+  (mat as any).emissiveIntensity = i * 1.0;
+  if (bloomPass) {
+    bloomPass.strength = g * 1.8;
+    (bloomPass as { strength: number; radius?: number }).radius = 0.25 + g * (0.9 - 0.25);
+  }
+}
+
 export default function RendererCanvas({
-  modelUrl = "/models/girl.glb",
+  modelUrl = "/models/Female.glb",
   selectedAvatarId,
   onAvatarSwapComplete,
   onAvatarLoadError,
@@ -493,6 +629,11 @@ export default function RendererCanvas({
   enableAutoRotate = false,
   morphIntensity,
   featureToMorph,
+  selectedMorphKeys = [],
+  deselectedEventId = 0,
+  deselectedMorphKeys = [],
+  selectedEventId = 0,
+  selectedMorphKeys: selectedMorphKeysFromEvent = [],
   featureGain,
   disableDefaultRoutingWhenEmpty = false,
 
@@ -510,6 +651,13 @@ export default function RendererCanvas({
   outfitVisibility,
   onOutfitOptions,
   wigglePct = 50, // Default: 50% (median)
+  onRendererReady,
+  parameterSettings = {},
+  featureTriggers = {},
+  featureTriggersRef: featureTriggersRefFromParent,
+  wireframeEnabled = false,
+  activeCam = "cam1",
+  presetClickToken = 0,
 }: RendererCanvasProps) {
   // CRITICAL: Use modelUrl prop directly (from activeAvatar.modelUrl)
   // This is the model that's currently rendered. When it changes, we start a transition.
@@ -528,6 +676,8 @@ export default function RendererCanvas({
     h: 0,
     err: "",
     last: "",
+    fps: 0,
+    polygons: 0,
   });
   
   // Wiggle strength from prop (0..100)
@@ -559,6 +709,8 @@ export default function RendererCanvas({
 
   const onOutfitOptionsRef = useRef<RendererCanvasProps["onOutfitOptions"]>(onOutfitOptions);
   onOutfitOptionsRef.current = onOutfitOptions;
+
+  const currentProfileRef = useRef<AvatarProfile | null>(null);
 
   const outfitVisibilityRef = useRef<Record<string, boolean>>({});
   outfitVisibilityRef.current = outfitVisibility ?? {};
@@ -603,6 +755,10 @@ const featRef = useRef<AudioFeatures>({
   const featureToMorphRef = useRef<RendererCanvasProps["featureToMorph"]>({});
   featureToMorphRef.current = featureToMorph ?? {};
 
+  // CRITICAL: Ref so animate() always uses latest selected morph keys (avoids stale closure)
+  const selectedMorphKeysRef = useRef<string[]>([]);
+  selectedMorphKeysRef.current = selectedMorphKeys ?? [];
+
   const featureGainRef = useRef<RendererCanvasProps["featureGain"]>({});
   featureGainRef.current = featureGain ?? {};
 
@@ -638,30 +794,192 @@ const featRef = useRef<AudioFeatures>({
   const restFreezeRef = useRef<number>(restFreezeToken);
   restFreezeRef.current = restFreezeToken;
 
-  // Wiggle strength control (0-100%)
-  const wigglePctRef = useRef<number>(wigglePct);
-  const wiggleControllerRef = useRef<WiggleController | null>(null);
+  const activeCamRef = useRef<"cam1" | "cam2" | "cam3">(activeCam);
+  activeCamRef.current = activeCam;
+  /** Set when we finish lerping to a preset; only lerp again when user clicks a preset (presetClickToken) */
+  const lastPresetReachedRef = useRef<"cam1" | "cam2" | "cam3" | null>(null);
+  /** When user switches preset, we save current state to this preset key (in next animate frame) */
+  const presetToSaveRef = useRef<"cam1" | "cam2" | "cam3" | null>(null);
+  /** Per-preset saved camera state (position, target, fov); null = use default preset. Reset on page reload. */
+  const savedCameraStateRef = useRef<Record<"cam1" | "cam2" | "cam3", { position: { x: number; y: number; z: number }; target: { x: number; y: number; z: number }; fov: number } | null>>({
+    cam1: null,
+    cam2: null,
+    cam3: null,
+  });
+  const presetClickTokenRef = useRef<number>(presetClickToken);
+  if (presetClickTokenRef.current !== presetClickToken) {
+    presetClickTokenRef.current = presetClickToken;
+    presetToSaveRef.current = lastPresetReachedRef.current;
+    lastPresetReachedRef.current = null;
+  }
+  
+  // Parameter settings ref (for ART mode)
+  const parameterSettingsRef = useRef<Partial<Record<string, { sensitivity: number; invert: boolean; HIG: boolean; art: boolean }>>>(parameterSettings);
+  parameterSettingsRef.current = parameterSettings;
+  
+  // Feature triggers: use parent ref when provided (avoids re-renders); otherwise sync from prop
+  const internalFeatureTriggersRef = useRef<Partial<Record<FeatureKey, boolean>>>(featureTriggers);
+  const featureTriggersRef = featureTriggersRefFromParent ?? internalFeatureTriggersRef;
+  if (!featureTriggersRefFromParent) internalFeatureTriggersRef.current = featureTriggers;
 
-  // Track wigglePct changes and update controller
+  // Store removed morphs to reset at end of tick (after all apply)
+  const removedToResetRef = useRef<Set<string>>(new Set());
+  
+  // Previous deselection event ID (for event-based deselection)
+  const prevDeselectedEventIdRef = useRef<number>(0);
+  const prevSelectedEventIdRef = useRef<number>(0);
+  
+  // Previous resolved selected morph keys (for deterministic diff-based deselection)
+  // This uses selectedMorphKeys prop (UI universe) filtered by morphSlots key-space
+  // to avoid alias/namespace mismatches with deselectedMorphKeys payload
+  const prevSelectedResolvedRef = useRef<Set<string>>(new Set());
+  
+  // Deselection override lock: prevents ART/LOOP/RANDOM from re-writing to deselected morphs
+  // Map<morphKey, lockUntilMs> - lock expires after 200ms to allow deselection to "win"
+  const deselectedLockRef = useRef<Map<string, number>>(new Map());
+  
+  // Force-zero set: morphs that must be forced to 0 every frame (until re-selected)
+  // This is a failsafe that writes 0 directly to morphTargetInfluences after all other writes
+  const forceZeroRef = useRef<Set<string>>(new Set());
+  
+  // Killed morphs: morphs that were deselected and must never be written to again
+  // This is a kill-switch that prevents deselected morphs from being re-initialized in any apply-path
+  const killedMorphsRef = useRef<Set<string>>(new Set());
+
+  // Renderer ref for tone mapping/exposure updates
+  const rendererRef = useRef<THREE.WebGLRenderer | null>(null);
+
+
+  // Wiggle strength control (0-100%)
+  // Initialize ref with prop value immediately (before any effects)
+  // Update ref immediately when prop changes (before effects run)
+  const wigglePctRef = useRef<number>(wigglePct);
+  wigglePctRef.current = wigglePct; // Always keep ref in sync with prop
+  const wiggleControllerRef = useRef<WiggleController | null>(null);
+  const lastAppliedWigglePctRef = useRef<number | null>(null); // Track what was last applied to controller
+
+  // Track wigglePct changes and update controller immediately
   useEffect(() => {
     wigglePctRef.current = wigglePct;
     if (wiggleControllerRef.current) {
+      // Apply immediately when controller is ready
       wiggleControllerRef.current.setParams({ wigglePct });
+      lastAppliedWigglePctRef.current = wigglePct;
+      
+      // Dev-only log for debugging
+      if (process.env.NODE_ENV !== "production" && localStorage.getItem("spec:debug") === "1") {
+        console.log("[WIGGLE UPDATE] ui=%", wigglePct, "applied to rig");
+      }
     }
   }, [wigglePct]);
+  
+  // Sync wiggle value when controller becomes available (after model load)
+  // This ensures persisted value is applied even if controller is created before useEffect runs
+  // We use a ref to track if we've synced, and sync whenever controller exists but value doesn't match
+  const hasSyncedOnInitRef = useRef<boolean>(false);
+  
+  // This effect runs after render to catch when controller becomes available
+  useEffect(() => {
+    const controller = wiggleControllerRef.current;
+    const currentValue = wigglePctRef.current;
+    
+    if (controller && lastAppliedWigglePctRef.current !== currentValue) {
+      controller.setParams({ wigglePct: currentValue });
+      lastAppliedWigglePctRef.current = currentValue;
+      hasSyncedOnInitRef.current = true;
+      
+      // Dev-only log for debugging
+      if (process.env.NODE_ENV !== "production" && localStorage.getItem("spec:debug") === "1") {
+        console.log("[WIGGLE SYNC] ui=%", currentValue, "synced to rig (controller available)");
+      }
+    } else if (!controller) {
+      // Reset sync flag when controller is disposed
+      hasSyncedOnInitRef.current = false;
+      lastAppliedWigglePctRef.current = null;
+    }
+  });
 
   const lastModeRef = useRef<string>("");
   const restAppliedRef = useRef(false);
+  // Dirty flag: tracks if REST mode needs to recalculate/apply morphs
+  const restDirtyRef = useRef(true); // Start dirty to ensure initial apply
+  const prevUserMorphsRef = useRef<Record<string, number>>({});
+  const prevFeatRef = useRef<AudioFeatures>({ rms: 0, low: 0, mid: 0, high: 0, centroid: 0, spread: 0, flux: 0, onset: 0, onsetLow: 0, onsetHigh: 0, zcr: 0, envelope: 0 });
 
   // Track current model URL (what's actually rendered)
   const currentModelUrlRef = useRef<string | undefined>(undefined);
   const currentAnimationRef = useRef<string | undefined>(selectedAnimation);
   
-  // Store gltfRoot ref for bone lookup
+  // Store gltfRoot ref for bone lookup and wireframe toggle
   const gltfRootForBoneLookupRef = useRef<THREE.Object3D | null>(null);
+  const sharedWireframeBaseRef = useRef<THREE.MeshBasicMaterial | null>(null);
+  const sharedWireOverlayMatRef = useRef<THREE.MeshBasicMaterial | null>(null);
+  const wireframeEnabledRef = useRef(wireframeEnabled);
+  wireframeEnabledRef.current = wireframeEnabled;
 
   // NOTE: applyTargetsRef removed - now using applyBoneLRef and applyBoneRRef directly
   
+  // Ensure outfit options are always loaded, even if callback was missed
+  // This effect re-calls onOutfitOptions whenever selectedAvatarId changes and we have outfit data
+  useEffect(() => {
+    // Check if we have stored outfit data from a previous load
+    const lastOutfitData = (window as any).__lastOutfitData;
+    if (lastOutfitData && onOutfitOptions && selectedAvatarId) {
+      // Re-call onOutfitOptions to ensure UI always has outfit data
+      // This handles cases where the callback was missed or model was already loaded
+      const currentAvatarId = selectedAvatarId || lastOutfitData.avatarId;
+      if (currentAvatarId === lastOutfitData.avatarId) {
+        // Use a small delay to ensure callback is registered
+        const timeoutId = setTimeout(() => {
+          if (onOutfitOptions) {
+            onOutfitOptions(currentAvatarId, lastOutfitData.options, lastOutfitData.emptyReason);
+          }
+        }, 100);
+        return () => clearTimeout(timeoutId);
+      }
+    }
+  }, [selectedAvatarId, onOutfitOptions]);
+
+  // Wireframe toggle: set mesh material to black base and show/hide wire overlay (only on toggle change, no per-frame work)
+  useEffect(() => {
+    const root = gltfRootForBoneLookupRef.current;
+    const baseMat = sharedWireframeBaseRef.current;
+    const wireMat = sharedWireOverlayMatRef.current;
+    if (!root || !baseMat || !wireMat) return;
+    root.traverse((obj) => {
+      const anyObj = obj as any;
+      if (!anyObj.isMesh && !anyObj.isSkinnedMesh) return;
+      const mesh = obj as THREE.Mesh;
+      const original = mesh.userData?.originalMaterial as THREE.Material | undefined;
+      const wireOverlay = mesh.userData?.wireOverlay as THREE.Mesh | undefined;
+      if (original === undefined || wireOverlay === undefined) return;
+      if (wireframeEnabled) {
+        if (Array.isArray(mesh.material)) {
+          mesh.material = mesh.material.map(() => baseMat);
+        } else {
+          mesh.material = baseMat;
+        }
+        const mats = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
+        for (const m of mats) (m as any).needsUpdate = true;
+        (wireOverlay as THREE.Mesh).material = wireMat;
+        wireOverlay.visible = true;
+        (mesh.userData as any).__wireframeModeActive = true;
+      } else {
+        mesh.material = original;
+        wireOverlay.visible = false;
+        (mesh.userData as any).__wireframeModeActive = false;
+      }
+    });
+  }, [wireframeEnabled]);
+
+  useEffect(() => {
+    return () => {
+      sharedWireframeBaseRef.current?.dispose();
+      sharedWireframeBaseRef.current = null;
+      sharedWireOverlayMatRef.current?.dispose();
+      sharedWireOverlayMatRef.current = null;
+    };
+  }, []);
 
   useEffect(() => {
     console.log("[RendererCanvas] useEffect start", { modelUrl, selectedAvatarId });
@@ -674,9 +992,11 @@ const featRef = useRef<AudioFeatures>({
     
     // Load model immediately when modelUrl changes (instant swap, no transitions)
     if (currentModelUrlRef.current !== modelUrl) {
+      if (DEV_LOGS) {
       console.log("[RendererCanvas] Avatar change detected - loading new model immediately");
       console.log("[RendererCanvas]   OLD model:", currentModelUrlRef.current);
       console.log("[RendererCanvas]   NEW model:", modelUrl);
+      }
       
       // Update ref immediately to prevent duplicate loads
       currentModelUrlRef.current = modelUrl;
@@ -702,13 +1022,13 @@ const featRef = useRef<AudioFeatures>({
     // measure
     const w0 = mount.clientWidth;
     const h0 = mount.clientHeight;
-    console.log("[RendererCanvas] mount size", w0, h0);
+    if (DEV_LOGS) console.log("[RendererCanvas] mount size", w0, h0);
     setDbg((d) => ({ ...d, w: w0, h: h0, last: `mount size ${w0}x${h0}` }));
 
     const scene = new THREE.Scene();
     scene.background = new THREE.Color(0x07070a);
 
-    const camera = new THREE.PerspectiveCamera(35, w0 / Math.max(1, h0), 0.1, 200);
+    const camera = new THREE.PerspectiveCamera(28, w0 / Math.max(1, h0), 0.1, 200);
     camera.position.set(0, 1.4, 2.8);
 
     const renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: "high-performance" });
@@ -718,7 +1038,21 @@ const featRef = useRef<AudioFeatures>({
     renderer.toneMapping = THREE.ACESFilmicToneMapping;
     renderer.toneMappingExposure = 1.0;
 
+    renderer.info.autoReset = false;
+
+    rendererRef.current = renderer;
+
+    const composer = new EffectComposer(renderer);
+    composer.addPass(new RenderPass(scene, camera));
+    const bloomPass = new UnrealBloomPass(new THREE.Vector2(w0, h0), 2.5, 0.6, 0.2);
+    composer.addPass(bloomPass);
+
     mount.appendChild(renderer.domElement);
+    
+    // Notify parent that renderer is ready (for PerfHud)
+    if (onRendererReady) {
+      onRendererReady(renderer, renderer.domElement);
+    }
     
 
     // one more resize after layout settles
@@ -727,6 +1061,9 @@ const featRef = useRef<AudioFeatures>({
       const h = mount.clientHeight;
       renderer.setSize(w, h);
       renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+      composer.setSize(w, h);
+      composer.setPixelRatio(renderer.getPixelRatio());
+      bloomPass.resolution.set(w, h);
       camera.aspect = w / Math.max(1, h);
       camera.updateProjectionMatrix();
       console.log("[RendererCanvas] post-raf resize", w, h);
@@ -739,25 +1076,25 @@ const featRef = useRef<AudioFeatures>({
     const key = new THREE.DirectionalLight(0xffffff, 0);
     key.name = "KeyLight";
     key.position.set(LIGHT_POSITIONS.key.x, LIGHT_POSITIONS.key.y, LIGHT_POSITIONS.key.z);
-    key.castShadow = false; // No shadows
+    key.castShadow = false;
     scene.add(key);
 
     const fill = new THREE.DirectionalLight(0xffffff, 0);
     fill.name = "Fill";
     fill.position.set(LIGHT_POSITIONS.fill.x, LIGHT_POSITIONS.fill.y, LIGHT_POSITIONS.fill.z);
-    fill.castShadow = false; // No shadows
+    fill.castShadow = false;
     scene.add(fill);
 
     const rim = new THREE.DirectionalLight(0xffffff, 0);
     rim.name = "Rim";
     rim.position.set(LIGHT_POSITIONS.rim.x, LIGHT_POSITIONS.rim.y, LIGHT_POSITIONS.rim.z);
-    rim.castShadow = false; // No shadows
+    rim.castShadow = false;
     scene.add(rim);
 
     const top = new THREE.DirectionalLight(0xffffff, 0);
     top.name = "Top";
     top.position.set(LIGHT_POSITIONS.top.x, LIGHT_POSITIONS.top.y, LIGHT_POSITIONS.top.z);
-    top.castShadow = false; // No shadows
+    top.castShadow = false;
     scene.add(top);
 
     const ambient = new THREE.AmbientLight(0xffffff, 0);
@@ -772,7 +1109,7 @@ const featRef = useRef<AudioFeatures>({
       ["Top", top],
       ["Ambient", ambient],
     ]);
-    
+
     // Light update smoothing (exponential lerp rate per frame at 60fps)
     const LIGHT_SMOOTH_RATE = 0.15; // 0..1, higher = faster
     
@@ -892,15 +1229,25 @@ const featRef = useRef<AudioFeatures>({
     
     // Helper: Map audio parameter to computed parameter value (0..1)
     // Uses computed UI parameters (same values shown in UI) for accurate modulation
-    // INTENSITY and MOOD use the same values as VU meters (from computeAutoLighting)
+    // INTENSITY and MOOD are now included in computedParams, but we also check refs as fallback
     const getAudioModValue = (param: AudioParameter, computedParams: Record<string, number>): number => {
       if (param === "Manual") return 1.0;
       
-      // INTENSITY and MOOD use the same values as VU meters (from computeAutoLighting)
+      // INTENSITY and MOOD: prefer computedParams (from page.tsx), fallback to refs
       if (param === "INTENSITY") {
+        const value = computedParams["INTENSITY"];
+        if (value !== undefined) {
+          return clamp01(value);
+        }
+        // Fallback to ref (for backwards compatibility)
         return clamp01(lightingIntensityRef.current);
       }
       if (param === "MOOD") {
+        const value = computedParams["MOOD"];
+        if (value !== undefined) {
+          return clamp01(value);
+        }
+        // Fallback to ref (for backwards compatibility)
         return clamp01(lightingMoodRef.current);
       }
       
@@ -975,10 +1322,27 @@ const featRef = useRef<AudioFeatures>({
     const morphSlots = new Map<string, MorphSlot[]>();
 
     const morphSmooth = new Map<string, number>();
+    
+    // ART mode state per morphKey
+    type ArtMem = {
+      peak: number;
+      polarity: 1 | -1;
+      prevBase: number;
+      isArtTarget: boolean; // Sticky flag: true if this morphKey is an ART target
+      artOwnerParamId: string | null; // Which parameter enabled ART for this morphKey (for toggle-off detection)
+    };
+    const artMem = new Map<string, ArtMem>();
+    
+    // Health check tracking: track when morphs were last written to/touched (DEV only)
+    const lastWriteAt = new Map<string, number>(); // Map<morphKey, timestamp>
+    const lastTouchAt = new Map<string, number>(); // Map<morphKey, timestamp>
 
     let mixer: THREE.AnimationMixer | null = null;
     let activeAction: THREE.AnimationAction | null = null;
     let gltfRoot: THREE.Object3D | null = null;
+    // Cache meshes with emissive materials to avoid scene.traverse every frame when lights off/on
+    type EmissiveEntry = { mesh: THREE.Mesh; mats: Array<{ mat: THREE.MeshStandardMaterial | THREE.MeshPhysicalMaterial; original: number }> };
+    let emissiveMeshesCache: EmissiveEntry[] = [];
 
     const actions = new Map<string, THREE.AnimationAction>();
     let initialRestSnap: Map<THREE.Bone, BoneSnapshot> | null = null;
@@ -998,16 +1362,34 @@ const featRef = useRef<AudioFeatures>({
 
     lastModeRef.current = "";
     restAppliedRef.current = false;
+    restDirtyRef.current = true; // Start dirty
 
     const disposeObject = (root: THREE.Object3D) => {
       root.traverse((obj) => {
         const anyObj = obj as any;
         if (anyObj.isMesh) {
           const mesh = anyObj as THREE.Mesh;
-          mesh.geometry?.dispose?.();
+          if ((mesh.userData as any)?.__isWireOverlay) return;
+          // Dispose geometry
+          if (mesh.geometry) {
+            mesh.geometry.dispose();
+          }
+          // Dispose materials and textures
           const mat: any = (mesh as any).material;
-          if (Array.isArray(mat)) mat.forEach((m) => m?.dispose?.());
-          else mat?.dispose?.();
+          const materials = Array.isArray(mat) ? mat : (mat ? [mat] : []);
+          for (const m of materials) {
+            if (!m) continue;
+            // Dispose all textures in material
+            const textureProps = ['map', 'normalMap', 'roughnessMap', 'metalnessMap', 'aoMap', 'emissiveMap', 'bumpMap', 'displacementMap', 'alphaMap', 'envMap'];
+            for (const prop of textureProps) {
+              const texture = (m as any)[prop];
+              if (texture && texture.isTexture) {
+                texture.dispose();
+              }
+            }
+            // Dispose material
+            m.dispose();
+          }
         }
       });
     };
@@ -1082,29 +1464,78 @@ const featRef = useRef<AudioFeatures>({
           if (process.env.NODE_ENV !== 'production') {
             const titsSlots = morphSlots.get('tits');
             const buttSlots = morphSlots.get('butt');
-            if (titsSlots && titsSlots.length > 0) {
-              const titsValue = titsSlots[0].mesh.morphTargetInfluences?.[titsSlots[0].index] || 0;
-              console.log('[REST] ONE-SHOT reset morphs - tits:', titsValue, '(should be 0)');
+            if (DEV_LOGS) {
+              if (titsSlots && titsSlots.length > 0) {
+                const titsValue = titsSlots[0].mesh.morphTargetInfluences?.[titsSlots[0].index] || 0;
+                console.log('[REST] ONE-SHOT reset morphs - tits:', titsValue, '(should be 0)');
+              }
+              if (buttSlots && buttSlots.length > 0) {
+                const buttValue = buttSlots[0].mesh.morphTargetInfluences?.[buttSlots[0].index] || 0;
+                console.log('[REST] ONE-SHOT reset morphs - butt:', buttValue, '(should be 0)');
+              }
+              console.log('[REST] Morph reset complete. After this, UI sliders and audio will apply normally.');
             }
-            if (buttSlots && buttSlots.length > 0) {
-              const buttValue = buttSlots[0].mesh.morphTargetInfluences?.[buttSlots[0].index] || 0;
-              console.log('[REST] ONE-SHOT reset morphs - butt:', buttValue, '(should be 0)');
-            }
-            console.log('[REST] Morph reset complete. After this, UI sliders and audio will apply normally.');
           }
       
       restAppliedRef.current = true;
     };
 
-    const setMorphByKey = (name: string, value01: number) => {
+    // Resolver: maps UI key to resolved slot keys (keys that actually exist in morphSlots)
+    // This handles case-insensitive matching and ensures we work in the correct key-space
+    const resolveMorphKeys = (uiKey: string): string[] => {
+      if (!uiKey) return [];
+      const profile = currentProfileRef.current;
+
+      // Macro: expand to target keys that exist in morphSlots
+      const macro = profile?.macroMorphs?.[uiKey];
+      if (macro?.length) {
+        const out: string[] = [];
+        for (const t of macro) {
+          if (morphSlots.has(t.key)) out.push(t.key);
+        }
+        if (out.length) return out;
+      }
+
+      // First try exact match (most common case)
+      if (morphSlots.has(uiKey)) return [uiKey];
+
+      // Try case-insensitive match
+      const uiKeyLower = uiKey.toLowerCase();
+      const resolved: string[] = [];
+      for (const slotKey of morphSlots.keys()) {
+        if (slotKey.toLowerCase() === uiKeyLower) resolved.push(slotKey);
+      }
+      return resolved;
+    };
+
+    // Writes directly to morph slots (no macro expansion). maxOverride: brukes av macro for targets uten morphConfig.
+    const setMorphByKeyDirect = (name: string, value01: number, maxOverride?: number) => {
       const slots = morphSlots.get(name);
       if (!slots || slots.length === 0) return;
-      const v = clamp01(value01);
+      const profile = currentProfileRef.current;
+      const max = maxOverride ?? profile?.morphConfig?.[name]?.max ?? 1;
+      const v = Math.max(0, Math.min(max, value01 * max));
       for (const slot of slots) {
         const inf = slot.mesh.morphTargetInfluences;
         if (!inf) continue;
         inf[slot.index] = v;
       }
+    };
+
+    const setMorphByKey = (name: string, value01: number) => {
+      const profile = currentProfileRef.current;
+
+      // Macro: drive multiple shape keys (one level only – targets are written direct, no recursive macro)
+      const macro = profile?.macroMorphs?.[name];
+      if (macro?.length) {
+        for (const t of macro) {
+          const w = t.weight ?? 1;
+          setMorphByKeyDirect(t.key, value01 * w, t.max);
+        }
+        return;
+      }
+
+      setMorphByKeyDirect(name, value01);
     };
 
     const getGain = (k: FeatureKey) => {
@@ -1125,6 +1556,7 @@ const featRef = useRef<AudioFeatures>({
       if (wiggleControllerRef.current) {
         wiggleControllerRef.current.dispose();
         wiggleControllerRef.current = null;
+        lastAppliedWigglePctRef.current = null; // Reset tracking when controller is disposed
       }
 
       loader.load(
@@ -1133,16 +1565,23 @@ const featRef = useRef<AudioFeatures>({
           console.log("[RendererCanvas] ✅ glb loaded:", urlToLoad);
           setDbg((d) => ({ ...d, phase: "LOADED", err: "", last: "gltf loaded ✅" }));
 
+          // Stale-load guard: only apply this result if this load is still the current one
+          if (currentModelUrlRef.current !== urlToLoad) {
+            disposeObject(gltf.scene);
+            if (DEV_LOGS) console.log("[RendererCanvas] Discarded stale load:", urlToLoad, "current:", currentModelUrlRef.current);
+            return;
+          }
+
           const resolvedAvatarId =
             selectedAvatarId || AVATAR_REGISTRY.find((a) => a.modelUrl === urlToLoad)?.id || "unknown";
+
+          currentProfileRef.current = getProfile(resolvedAvatarId) ?? null;
 
           // cleanup previous (GPU-safe disposal)
           if (gltfRoot) {
             characterGroup.remove(gltfRoot);
             disposeObject(gltfRoot);
-            
-            // Clear spring-offset state (removed - no longer used)
-            
+            emissiveMeshesCache = [];
             gltfRoot = null;
           }
 
@@ -1156,6 +1595,24 @@ const featRef = useRef<AudioFeatures>({
 
           gltfRoot = gltf.scene;
           characterGroup.add(gltfRoot);
+          gltfRootForBoneLookupRef.current = gltfRoot;
+
+          // Build cache of meshes with emissive materials (avoids scene.traverse every frame)
+          emissiveMeshesCache = [];
+          gltfRoot.traverse((obj) => {
+            if (!(obj instanceof THREE.Mesh) || !obj.material) return;
+            const mesh = obj;
+            const materials = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
+            const mats: Array<{ mat: THREE.MeshStandardMaterial | THREE.MeshPhysicalMaterial; original: number }> = [];
+            for (const mat of materials) {
+              if (mat instanceof THREE.MeshStandardMaterial || mat instanceof THREE.MeshPhysicalMaterial) {
+                const original = (mat as any).emissiveIntensity ?? 1.0;
+                if (!(mat as any).__originalEmissiveIntensity) (mat as any).__originalEmissiveIntensity = original;
+                mats.push({ mat, original });
+              }
+            }
+            if (mats.length > 0) emissiveMeshesCache.push({ mesh, mats });
+          });
 
           // Debug: inspect where dot-prefixed names actually land after GLB import
           // (node.name vs node.userData.name vs parent.name)
@@ -1193,10 +1650,12 @@ const featRef = useRef<AudioFeatures>({
               i++;
             });
 
-            console.groupCollapsed(`[OutfitDebug] ${resolvedAvatarId} first50 + dot-hits`);
-            console.log("[OutfitDebug] first50:", first);
-            console.log("[OutfitDebug] dot-hits:", dotHits);
-            console.groupEnd();
+            if (DEV_LOGS) {
+              console.groupCollapsed(`[OutfitDebug] ${resolvedAvatarId} first50 + dot-hits`);
+              console.log("[OutfitDebug] first50:", first);
+              console.log("[OutfitDebug] dot-hits:", dotHits);
+              console.groupEnd();
+            }
           }
 
           // collect morph targets (multi-mesh)
@@ -1207,14 +1666,19 @@ const featRef = useRef<AudioFeatures>({
             
             // Disable any lights found inside the GLB model
             if (obj instanceof THREE.Light) {
-              console.warn("[RendererCanvas] ⚠️ Found light inside GLB model:", obj.name || obj.uuid.substring(0, 8), "- disabling");
+              if (DEV_LOGS) {
+                console.warn("[RendererCanvas] ⚠️ Found light inside GLB model:", obj.name || obj.uuid.substring(0, 8), "- disabling");
+              }
               obj.intensity = 0;
               obj.visible = false;
             }
             
             if (anyObj.isMesh) {
               const mesh = anyObj as THREE.Mesh;
-              
+              if ((mesh.userData as any)?.__wireframeModeActive) return;
+              if (mesh.material && mesh.userData.originalMaterial === undefined) {
+                mesh.userData.originalMaterial = Array.isArray(mesh.material) ? mesh.material.slice() : mesh.material;
+              }
               // Store original emissive intensity for later restoration
               if (mesh.material) {
                 const materials = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
@@ -1269,11 +1733,83 @@ const featRef = useRef<AudioFeatures>({
             }
           });
 
+          if (!sharedWireframeBaseRef.current) {
+            const baseBlackMat = new THREE.MeshBasicMaterial({ color: 0x000000 });
+            baseBlackMat.transparent = false;
+            baseBlackMat.opacity = 1;
+            baseBlackMat.depthTest = true;
+            baseBlackMat.depthWrite = true;
+            baseBlackMat.blending = THREE.NormalBlending;
+            baseBlackMat.side = THREE.DoubleSide;
+            sharedWireframeBaseRef.current = baseBlackMat;
+          }
+          if (!sharedWireOverlayMatRef.current) {
+            sharedWireOverlayMatRef.current = new THREE.MeshBasicMaterial({
+              color: 0xffffff,
+              wireframe: true,
+              transparent: false,
+              opacity: 1,
+              depthWrite: false,
+              depthTest: false,
+              side: THREE.DoubleSide,
+            });
+          }
+          const baseBlackMat = sharedWireframeBaseRef.current;
+          const wireMat = sharedWireOverlayMatRef.current;
+          const wireOn = wireframeEnabledRef.current;
+          gltfRoot.traverse((obj) => {
+            const anyObj = obj as any;
+            if (!anyObj.isMesh && !anyObj.isSkinnedMesh) return;
+            const child = obj as THREE.Mesh;
+            if (!child.geometry || !child.material || child.userData?.originalMaterial === undefined) return;
+            if (child.userData.wireOverlay != null) return;
+            let overlay: THREE.Mesh | THREE.SkinnedMesh;
+            if (anyObj.isSkinnedMesh) {
+              const skinned = child as THREE.SkinnedMesh;
+              overlay = new THREE.SkinnedMesh(skinned.geometry, wireMat);
+              overlay.bind(skinned.skeleton, skinned.bindMatrix);
+              overlay.skeleton = skinned.skeleton;
+              overlay.bindMatrix.copy(skinned.bindMatrix);
+              overlay.bindMatrixInverse.copy(skinned.bindMatrixInverse);
+              overlay.morphTargetInfluences = skinned.morphTargetInfluences;
+              overlay.morphTargetDictionary = skinned.morphTargetDictionary;
+            } else {
+              overlay = new THREE.Mesh(child.geometry, wireMat);
+            }
+            overlay.renderOrder = 999;
+            overlay.frustumCulled = false;
+            (overlay.userData as any).__isWireOverlay = true;
+            child.add(overlay);
+            child.userData.wireOverlay = overlay;
+            overlay.visible = wireOn;
+            if (wireOn) {
+              if (Array.isArray(child.material)) {
+                child.material = child.material.map(() => baseBlackMat);
+              } else {
+                child.material = baseBlackMat;
+              }
+              (child.userData as any).__wireframeModeActive = true;
+            }
+          });
+
           // Discover outfit options from the loaded avatar
           try {
             const res = extractOutfitOptions(gltfRoot);
             outfitNodeMapRef.current = res.idToObject;
-            onOutfitOptionsRef.current?.(resolvedAvatarId, res.options, res.emptyReason || undefined);
+            // Always call onOutfitOptions when outfits are discovered
+            // This ensures outfits are always loaded in all states (REST, ANIM, etc.)
+            // Store outfit data for potential re-call if callback was missed
+            const outfitData = {
+              avatarId: resolvedAvatarId,
+              options: res.options,
+              emptyReason: res.emptyReason || undefined
+            };
+            (window as any).__lastOutfitData = outfitData;
+            
+            // Call callback immediately
+            if (onOutfitOptionsRef.current) {
+              onOutfitOptionsRef.current(outfitData.avatarId, outfitData.options, outfitData.emptyReason);
+            }
 
             const shouldLog = DEBUG_OUTFIT_DISCOVERY || resolvedAvatarId === "girl3" || res.options.length === 0;
             if (shouldLog) {
@@ -1328,7 +1864,16 @@ const featRef = useRef<AudioFeatures>({
           } catch (e) {
             console.warn("[RendererCanvas] Outfit scan failed:", e);
             outfitNodeMapRef.current = new Map();
+            // Always call onOutfitOptions even on error, so UI knows to stop showing "Loading..."
             onOutfitOptionsRef.current?.(resolvedAvatarId, [], "Outfit scan error (see console).");
+          }
+          
+          // Ensure outfit options callback is always called, even if extractOutfitOptions somehow didn't
+          // This is a safety net to ensure UI always gets updated
+          if (!onOutfitOptionsRef.current) {
+            if (DEV_LOGS) {
+              console.warn("[RendererCanvas] onOutfitOptions callback not available when outfit scan completed");
+            }
           }
 
           const keys = Array.from(morphSlots.keys()).sort();
@@ -1341,6 +1886,7 @@ const featRef = useRef<AudioFeatures>({
           frozenRestSnap = null;
           lastFreezeToken = restFreezeRef.current;
 
+          // Mixer is already null from cleanup above, but ensure it's null
           if (mixer) {
             mixer.stopAllAction();
             mixer = null;
@@ -1553,9 +2099,12 @@ const featRef = useRef<AudioFeatures>({
           // Uses breastL/R directly (no jiggle-child bones required)
           if (skeleton) {
             try {
-              // Initialize wiggle controller (always enabled, default 50% strength)
+              // Get current wiggle value from ref (which has the persisted/prop value)
+              const initialWiggleValue = wigglePctRef.current;
+              
+              // Initialize wiggle controller with correct initial value (not hardcoded 50)
               wiggleControllerRef.current = createWiggleController({
-                wigglePct: 50, // Default 50% (median)
+                wigglePct: initialWiggleValue,
               });
               
               // Attach with bone names and parent
@@ -1568,15 +2117,23 @@ const featRef = useRef<AudioFeatures>({
                   buttParentName: "torso",
                 });
                 
-                // Set initial wiggle strength
-                wiggleControllerRef.current.setParams({ wigglePct: 50 });
+                // Set initial wiggle strength (use ref value, not hardcoded)
+                wiggleControllerRef.current.setParams({ wigglePct: initialWiggleValue });
+                lastAppliedWigglePctRef.current = initialWiggleValue;
                 
-                console.log("[RendererCanvas] ✅ Wiggle initialized (always enabled):", {
-                  skeletonBonesCount: skeleton.bones.length,
-                  initialWigglePct: 50,
-                  breastBones: ["breastL", "breastR"],
-                  buttBones: ["but_left", "but_right"],
-                });
+                // Dev-only log for debugging
+                if (process.env.NODE_ENV !== "production" && localStorage.getItem("spec:debug") === "1") {
+                  console.log("[WIGGLE INIT] ui=%", initialWiggleValue, "appliedSensitivity=", initialWiggleValue, "rigReady=", !!wiggleControllerRef.current);
+                }
+                
+                if (DEV_LOGS) {
+                  console.log("[RendererCanvas] ✅ Wiggle initialized (always enabled):", {
+                    skeletonBonesCount: skeleton.bones.length,
+                    initialWigglePct: initialWiggleValue,
+                    breastBones: ["breastL", "breastR"],
+                    buttBones: ["but_left", "but_right"],
+                  });
+                }
               }
             } catch (error) {
               console.error("[RendererCanvas] Failed to create wiggle controller:", error);
@@ -1588,11 +2145,12 @@ const featRef = useRef<AudioFeatures>({
 
           lastModeRef.current = "";
           restAppliedRef.current = false;
+          restDirtyRef.current = true; // Mark dirty when model loads
 
           // Notify parent that avatar swap is complete
           if (onAvatarSwapCompleteRef.current && resolvedAvatarId && resolvedAvatarId !== "unknown") {
             onAvatarSwapCompleteRef.current(resolvedAvatarId);
-            console.log("[RendererCanvas] Notified parent: avatar swap complete", resolvedAvatarId, "for model", urlToLoad);
+            if (DEV_LOGS) console.log("[RendererCanvas] Notified parent: avatar swap complete", resolvedAvatarId, "for model", urlToLoad);
           }
 
           if (logMorphTargets) {
@@ -1602,25 +2160,27 @@ const featRef = useRef<AudioFeatures>({
           }
           
           // DEBUG: Verify model is in scene (to diagnose white/pink canvas)
-          const tmpVec = new THREE.Vector3();
-          gltfRoot.getWorldPosition(tmpVec);
-          console.log("[DEBUG] Model in scene:", {
-            sceneChildren: scene.children.map(c => c.name || c.type || c.constructor.name),
-            characterGroupChildren: characterGroup.children.map(c => c.name || c.type || c.constructor.name),
-            gltfRootInCharacterGroup: characterGroup.children.includes(gltfRoot),
-            gltfRootWorldPos: tmpVec.toArray(),
-            gltfRootPosition: gltfRoot.position.toArray(),
-            gltfRootScale: gltfRoot.scale.toArray(),
-            cameraPosition: camera.position.toArray(),
-            cameraTarget: controls?.target?.toArray() || "no controls",
-            skinnedMeshCount: (() => {
-              let count = 0;
-              gltfRoot.traverse((obj) => {
-                if ((obj as any).isSkinnedMesh) count++;
-              });
-              return count;
-            })(),
-          });
+          if (DEV_LOGS) {
+            const tmpVec = new THREE.Vector3();
+            gltfRoot.getWorldPosition(tmpVec);
+            console.log("[DEBUG] Model in scene:", {
+              sceneChildren: scene.children.map(c => c.name || c.type || c.constructor.name),
+              characterGroupChildren: characterGroup.children.map(c => c.name || c.type || c.constructor.name),
+              gltfRootInCharacterGroup: characterGroup.children.includes(gltfRoot),
+              gltfRootWorldPos: tmpVec.toArray(),
+              gltfRootPosition: gltfRoot.position.toArray(),
+              gltfRootScale: gltfRoot.scale.toArray(),
+              cameraPosition: camera.position.toArray(),
+              cameraTarget: controls?.target?.toArray() || "no controls",
+              skinnedMeshCount: (() => {
+                let count = 0;
+                gltfRoot.traverse((obj) => {
+                  if ((obj as any).isSkinnedMesh) count++;
+                });
+                return count;
+              })(),
+            });
+          }
       },
       undefined,
       (err) => {
@@ -1641,7 +2201,8 @@ const featRef = useRef<AudioFeatures>({
 
     const clock = new THREE.Clock();
     let rafId = 0;
-    
+    let lastPolygonCount = 0;
+
     // FPS/dt tracking
     let fpsFrameCount = 0;
     let fpsLastTime = performance.now();
@@ -1650,26 +2211,67 @@ const featRef = useRef<AudioFeatures>({
     let dtMax = 0;
     let dtMin = Infinity;
 
+    // ============================================================================
+    // DETERMINISTIC "UNSELECTED = 0" PASS: Set all unselected morphs to 0 before render
+    // ============================================================================
+    // CRITICAL: This must run BEFORE renderer.render() to ensure 0 values are
+    // actually rendered. This is the single source of truth: if a morph is not
+    // selected, it must be 0. No kills, no locks, no forceZero - just this rule.
+    // ============================================================================
+    const applyUnselectedMorphReset = (selectedResolvedSet: Set<string>) => {
+      // Get user keys (user sliders are always allowed)
+      const userMorphs = userMorphsRef.current ?? {};
+      const userKeys = new Set(Object.keys(userMorphs));
+      
+      // For every morph slot, if it's not selected, set it to 0
+      for (const slotKey of morphSlots.keys()) {
+        // Skip user sliders (they are always allowed)
+        if (userKeys.has(slotKey)) continue;
+        
+        // If not selected, set to 0 deterministically
+        if (!selectedResolvedSet.has(slotKey)) {
+          // Remove state that could hold values
+          artMem.delete(slotKey);
+          morphSmooth.delete(slotKey);
+          
+          // Set to 0 directly
+          setMorphByKey(slotKey, 0);
+          
+          if (process.env.NODE_ENV !== 'production' && DEV_LOGS) {
+            console.log('[UNSELECTED RESET] Setting unselected morph to 0:', slotKey);
+          }
+        }
+      }
+    };
+
     const animate = () => {
       try {
-        const dt = clock.getDelta();
-        controls?.update();
+      const dt = clock.getDelta();
+      controls?.update();
         
-        // FPS/dt logging (every ~120 frames)
+        // FPS/dt logging and stats update
         fpsFrameCount++;
         const now = performance.now();
         const elapsed = now - fpsLastTime;
-        if (elapsed >= 2000) { // Every ~2 seconds
-          const avgFPS = (fpsFrameCount / elapsed) * 1000;
-          const avgDt = dtSum / fpsFrameCount;
-          console.log('[FPS Debug] Performance (every ~2s):', {
-            avgFPS: avgFPS.toFixed(1),
-            avgDt: avgDt.toFixed(4),
-            minDt: dtMin.toFixed(4),
-            maxDt: dtMax.toFixed(4),
-            frameCount: fpsFrameCount,
-            hasSpikes: dtMax > 0.05, // >50ms is a spike
-          });
+        
+        // Update FPS and polygon count in dbg state (every second) - dev only to avoid re-renders in prod
+        if (elapsed >= 1000 && process.env.NODE_ENV !== "production") {
+          const avgFPS = Math.round((fpsFrameCount / elapsed) * 1000);
+          const polygonCount = lastPolygonCount || 0;
+          setDbg((d) => ({ ...d, fps: avgFPS, polygons: polygonCount }));
+          
+          if (DEV_LOGS) { // Every ~2 seconds, only if debug enabled
+            const avgDt = dtSum / fpsFrameCount;
+            console.log('[FPS Debug] Performance (every ~2s):', {
+              avgFPS: avgFPS.toFixed(1),
+              avgDt: avgDt.toFixed(4),
+              minDt: dtMin.toFixed(4),
+              maxDt: dtMax.toFixed(4),
+              frameCount: fpsFrameCount,
+              hasSpikes: dtMax > 0.05, // >50ms is a spike
+            });
+          }
+          
           fpsFrameCount = 0;
           fpsSum = 0;
           dtSum = 0;
@@ -1691,6 +2293,7 @@ const featRef = useRef<AudioFeatures>({
           lastFreezeToken = restFreezeRef.current;
           frozenRestSnap = snapshotBones(gltfRoot);
           restAppliedRef.current = false;
+          restDirtyRef.current = true; // Mark dirty when freeze token changes
         }
 
         // Use current animation
@@ -1701,10 +2304,11 @@ const featRef = useRef<AudioFeatures>({
         if (mode !== wasMode) {
           // Reset one-shot flag when mode changes (allows REST reset when entering REST again)
           restAppliedRef.current = false;
+          restDirtyRef.current = true; // Mark dirty when mode changes
           lastModeRef.current = mode;
           
-          // Debug: Log mode transition
-          if (process.env.NODE_ENV !== 'production') {
+          // Debug: Log mode transition (only if DEV_LOGS enabled)
+          if (DEV_LOGS) {
             console.log('[Mode] Transition:', wasMode || '(initial)', '→', mode);
           }
           
@@ -1724,7 +2328,8 @@ const featRef = useRef<AudioFeatures>({
             }
             applyRestOnce();
           } else {
-            if (mixer) mixer.timeScale = animationSpeedRef.current; // Use current animation speed
+            // Speed is applied only on the action (setEffectiveTimeScale), not on mixer, to avoid double-apply when switching clips
+            if (mixer) mixer.timeScale = 1;
             if (actions.has(mode)) playByNameHard(mode);
           }
         }
@@ -1816,24 +2421,26 @@ const featRef = useRef<AudioFeatures>({
                     // Read bone position AFTER wiggle.update() (same frame, right before render)
                     const boneL = debugBreastL as THREE.Bone;
                     const boneR = debugBreastR as THREE.Bone;
-                    const bonePosAfterWiggleL = boneL.position.clone();
-                    const bonePosAfterWiggleR = boneR.position.clone();
-                    
-                    console.log('[Wiggle Proof] Bone position after wiggle.update() (every 120 frames):', {
-                      dt: clampedDt,
-                      estimatedFPS: 1.0 / clampedDt,
-                      boneL: {
-                        name: boneL.name,
-                        position: bonePosAfterWiggleL.toArray(),
-                        parent: boneL.parent?.name || 'none',
-                      },
-                      boneR: {
-                        name: boneR.name,
-                        position: bonePosAfterWiggleR.toArray(),
-                        parent: boneR.parent?.name || 'none',
-                      },
-                      wigglePct,
-                    });
+                    if (DEV_LOGS) {
+                      const bonePosAfterWiggleL = boneL.position.clone();
+                      const bonePosAfterWiggleR = boneR.position.clone();
+                      
+                      console.log('[Wiggle Proof] Bone position after wiggle.update() (every 120 frames):', {
+                        dt: clampedDt,
+                        estimatedFPS: 1.0 / clampedDt,
+                        boneL: {
+                          name: boneL.name,
+                          position: bonePosAfterWiggleL.toArray(),
+                          parent: boneL.parent?.name || 'none',
+                        },
+                        boneR: {
+                          name: boneR.name,
+                          position: bonePosAfterWiggleR.toArray(),
+                          parent: boneR.parent?.name || 'none',
+                        },
+                        wigglePct,
+                      });
+                    }
                   }
                 }
               }
@@ -1852,55 +2459,566 @@ const featRef = useRef<AudioFeatures>({
           // - Audio parameters work in REST
           // - UI sliders (tits/butt/fitness) work in REST
           // - All morph parameters are controllable regardless of animation state
+
+      // -------- AUDIO -> MORPHS (RAW) --------
+      const f = featRef.current;
+
+      const map = featureToMorphRef.current ?? {};
+      const hasAnyRoute = FEATURE_KEYS.some((k) => (map[k]?.length ?? 0) > 0);
+
+      const routing: Partial<Record<FeatureKey, string[]>> =
+        hasAnyRoute ? map : disableDefaultRef.current ? {} : map;
+
+      const userMorphs = userMorphsRef.current ?? {};
+      const userKeys = new Set(Object.keys(userMorphs));
+
+          // ============================================================================
+          // EVENT-BASED DESELECT RESET (diff-based, morphSlots key-space)
+          // ============================================================================
+          // Handle deselection events from UI using deterministic diff of selectedMorphKeys
+          // This avoids alias/namespace mismatches: deselectedMorphKeys payload may not match
+          // morphSlots/artMem key-space, so we diff selectedMorphKeys (UI universe) instead
+          // ============================================================================
           
-          // -------- AUDIO -> MORPHS (RAW) --------
-          const f = featRef.current;
-
-          const map = featureToMorphRef.current ?? {};
-          const hasAnyRoute = FEATURE_KEYS.some((k) => (map[k]?.length ?? 0) > 0);
-
-          const routing: Partial<Record<FeatureKey, string[]>> =
-            hasAnyRoute ? map : disableDefaultRef.current ? {} : map;
-
-          const userMorphs = userMorphsRef.current ?? {};
-          const userKeys = new Set(Object.keys(userMorphs));
-
-          const desired = new Map<string, number>();
-          for (const k of morphSmooth.keys()) desired.set(k, 0);
-
-          for (const fk of FEATURE_KEYS) {
-            const targets = routing[fk];
-            if (!targets || targets.length === 0) continue;
-
-            const v = clamp01((f[fk] as number) * getGain(fk));
-            if (v <= 0) continue;
-
-            for (const mk of targets) {
-              if (userKeys.has(mk)) continue;
+          // ============================================================================
+          // SELECTED GATE: Build selectedResolvedSet (source of truth, one per frame)
+          // ============================================================================
+          // This is the single source of truth: only morphs in this set can receive
+          // input from routing/ART. Unselected morphs are deterministically set to 0.
+          // ============================================================================
+          const selectedResolvedSet = new Set<string>();
+          const currentSelectedMorphKeys = selectedMorphKeysRef.current ?? [];
+          for (const uiKey of currentSelectedMorphKeys) {
+            if (userKeys.has(uiKey)) continue; // Skip user sliders
+            
+            // Resolve UI key to actual slot keys
+            const resolved = resolveMorphKeys(uiKey);
+            const isMacro = currentProfileRef.current?.macroMorphs?.[uiKey]?.length;
+            for (const resolvedKey of resolved) {
+              if (morphSlots.has(resolvedKey)) {
+                selectedResolvedSet.add(resolvedKey);
+              }
+            }
+            // uiKey (macro or routing key) is used in morphSmooth/touched; include for decay (REST)
+            if (resolved.length > 0 || isMacro) selectedResolvedSet.add(uiKey);
+          }
+          
+          // FAIL-OPEN: If selectedResolvedSet is empty, disable Selected Gate to restore baseline
+          // This prevents system from dying when resolver returns empty set (key-space mismatch)
+          const selectedGateEnabled = selectedResolvedSet.size > 0;
+          if (!selectedGateEnabled && currentSelectedMorphKeys.length > 0) {
+            // Log warning once per session (throttled)
+            if (process.env.NODE_ENV !== 'production' && DEV_LOGS) {
+              const warningKey = '__selectedGateWarningLogged';
+              if (!(window as any)[warningKey]) {
+                console.warn('[SELECTED GATE] Disabled because resolved set is empty (resolver mismatch).', {
+                  selectedMorphKeys: currentSelectedMorphKeys,
+                  selectedMorphKeysLength: currentSelectedMorphKeys.length,
+                  selectedResolvedSetSize: selectedResolvedSet.size,
+                  morphSlotsKeys: Array.from(morphSlots.keys()).slice(0, 10), // First 10 for debugging
+                });
+                (window as any)[warningKey] = true;
+              }
+            }
+          }
+          
+          // ============================================================================
+          // ART WRITE GUARD: Helper to check if morph is selected (fail-open)
+          // ============================================================================
+          // This helper is used ONLY in ART write-path to prevent ART from writing to
+          // unselected morphs. It always fails open (returns true) if resolver/prop is empty.
+          // ============================================================================
+          const isSelectedResolved = (mk: string): boolean => {
+            // Fail-open: If selectedMorphKeys is not provided or empty, allow all
+            const keys = selectedMorphKeysRef.current ?? [];
+            if (keys.length === 0) {
+              return true;
+            }
+            
+            // Fail-open: If selectedGateEnabled is false (resolved set was empty), allow all
+            if (!selectedGateEnabled) {
+              return true;
+            }
+            
+            // Check if mk is in resolved set
+            return selectedResolvedSet.has(mk);
+          };
+          
+          // Get current time (used for debug logging)
+          const now = performance.now();
+          
+          // ============================================================================
+          // EVENT-BASED DESELECT RESET (diff-based, morphSlots key-space)
+          // ============================================================================
+          // Handle deselection events from UI using deterministic diff of selectedMorphKeys
+          // This avoids alias/namespace mismatches: deselectedMorphKeys payload may not match
+          // morphSlots/artMem key-space, so we diff selectedMorphKeys (UI universe) instead
+          // ============================================================================
+          
+          // Diff: find morphs that were removed (in prev but not in current)
+          const removedResolved = new Set<string>();
+          for (const mk of prevSelectedResolvedRef.current) {
+            if (!selectedResolvedSet.has(mk)) {
+              removedResolved.add(mk);
+            }
+          }
+          
+          // CRITICAL: Deselect is now deterministic and NOT gated on deselectedEventId
+          // This ensures deselection works even if event ID is not updated correctly (e.g., in ART mode)
+          // Process deselection immediately whenever removedResolved.size > 0 (diff-based detection)
+          if (removedResolved.size > 0) {
+            // Process deselection: reset morph keys from diff (morphSlots key-space)
+            for (const mk of removedResolved) {
+              // Double-check: should already be filtered, but be safe
               if (!morphSlots.has(mk)) continue;
-
-              const prev = desired.get(mk) ?? 0;
-              const add = Math.pow(v, 2.0);
-              desired.set(mk, clamp01(prev + add));
+              
+              // CRITICAL: Hard-kill ART for deselected morph
+              // Delete all ART state (isArtTarget, peak, polarity, etc.) to prevent ART from holding value
+              artMem.delete(mk);
+              
+              // Remove from smoothing state immediately
+              morphSmooth.delete(mk);
+              
+              // Hard reset via morphSlots (ground truth) - reset immediately
+              const slots = morphSlots.get(mk);
+              if (slots) {
+                for (const slot of slots) {
+                  if (slot.mesh.morphTargetInfluences) {
+                    slot.mesh.morphTargetInfluences[slot.index] = 0;
+                  }
+                }
+              }
+              setMorphByKey(mk, 0);
+            }
+            
+            // If morphs were removed, force apply (mark dirty) to ensure reset happens this frame
+            if (removedResolved.size > 0) {
+              restDirtyRef.current = true;
+            }
+          }
+          
+          // CRITICAL: Update resolved selected set for next frame AFTER processing
+          // This ensures diff works correctly and prevents re-processing the same removals
+          prevSelectedResolvedRef.current = new Set(selectedResolvedSet);
+          
+          // ============================================================================
+          // SELECT EVENT HANDLER: Re-enable morphs on explicit UI selection + RESELECT RESET
+          // ============================================================================
+          const selectEventIdChanged = selectedEventId !== prevSelectedEventIdRef.current;
+          if (selectEventIdChanged && selectedMorphKeysFromEvent.length > 0) {
+            // Process selection event: re-enable exact morph keys that were selected
+            // CRITICAL: Resolve UI keys to actual slot keys (handles case-insensitive matching)
+            for (const uiKey of selectedMorphKeysFromEvent) {
+              if (userKeys.has(uiKey)) continue; // User sliders are always exempt
+              
+              // Resolve UI key to actual slot keys
+              const resolved = resolveMorphKeys(uiKey);
+              for (const resolvedKey of resolved) {
+                if (!morphSlots.has(resolvedKey)) continue;
+                
+                // ============================================================================
+                // RESELECT RESET: Clear all per-key state for newly selected morph
+                // ============================================================================
+                // This ensures newly selected morphs start from a fresh, correct state
+                // and cannot get stuck in "dead state" (stale refs, locks, uninitialized caches)
+                
+                // Clear ART state (remove any stale leftovers)
+                artMem.delete(resolvedKey);
+                
+                // Clear smoothing state (will be re-initialized on first write)
+                morphSmooth.delete(resolvedKey);
+                
+                // Clear any locks/killed/forceZero remnants (if they exist)
+                killedMorphsRef.current.delete(resolvedKey);
+                forceZeroRef.current.delete(resolvedKey);
+                deselectedLockRef.current.delete(resolvedKey);
+                removedToResetRef.current.delete(resolvedKey);
+                
+                // Re-bind check: verify slot is valid (mesh + index in range)
+                const slots = morphSlots.get(resolvedKey);
+                if (slots && slots.length > 0) {
+                  for (const slot of slots) {
+                    // Verify mesh and index are valid
+                    if (!slot.mesh || !slot.mesh.morphTargetInfluences) {
+                      if (process.env.NODE_ENV !== 'production' && DEV_LOGS) {
+                        console.warn('[RESELECT RESET] Invalid slot binding for:', resolvedKey, 'mesh missing or influences missing');
+                      }
+                      continue;
+                    }
+                    if (slot.index < 0 || slot.index >= (slot.mesh.morphTargetInfluences.length || 0)) {
+                      if (process.env.NODE_ENV !== 'production' && DEV_LOGS) {
+                        console.warn('[RESELECT RESET] Invalid slot index for:', resolvedKey, 'index:', slot.index, 'max:', slot.mesh.morphTargetInfluences.length);
+                      }
+                      continue;
+                    }
+                    
+                    // Seed morphSmooth with current influence (if valid)
+                    const currentInfluence = slot.mesh.morphTargetInfluences[slot.index] ?? 0;
+                    if (Number.isFinite(currentInfluence)) {
+                      morphSmooth.set(resolvedKey, currentInfluence);
+                    } else {
+                      // If current influence is invalid, start from 0
+                      morphSmooth.set(resolvedKey, 0);
+                      setMorphByKey(resolvedKey, 0);
+                    }
+                    
+                    // Reset health check tracking
+                    lastWriteAt.set(resolvedKey, now);
+                    lastTouchAt.set(resolvedKey, now);
+                  }
+                } else {
+                  // No slots found - this shouldn't happen if morphSlots.has() passed
+                  if (process.env.NODE_ENV !== 'production' && DEV_LOGS) {
+                    console.warn('[RESELECT RESET] No slots found for:', resolvedKey);
+                  }
+                }
+              }
+            }
+            
+            // Update event ID ref
+            prevSelectedEventIdRef.current = selectedEventId;
+            
+            // If morphs were selected, force apply (mark dirty) to ensure selection takes effect
+            if (selectedMorphKeysFromEvent.length > 0) {
+              restDirtyRef.current = true;
             }
           }
 
-          const kSmooth = 1 - Math.pow(1 - 0.35, dt * 60);
+          // Morph apply runs every frame (identical for REST and animations)
+            // MECHANICAL 1:1 APPLY with minimal visual smoothing
+            // All analysis, filtering and smoothing happens BEFORE mapped (in audio pipeline)
+            // After mapped: direct 1:1 target, with minimal visual smoothing to reduce frame noise
+            // No fallback, no peak/hold, no state, no time/trigger-based logic
+            
+            const SMOOTH = 0.15; // Minimal visual smoothing (0.1-0.2 max), just to dampen frame noise
 
-          for (const [mk, targetVal] of desired.entries()) {
-            const prev = morphSmooth.get(mk) ?? 0;
-            const next = lerp(prev, clamp01(targetVal), kSmooth);
-            morphSmooth.set(mk, next);
-            if (!userKeys.has(mk)) setMorphByKey(mk, next);
-          }
+      const desired = new Map<string, number>();
+            // Track which morphKeys actually got input from routing this frame
+            const touched = new Set<string>();
+            
+            // Map from morphKey to trigger (for ART mode) - uses external trigger signal from PlayPage
+            // This ensures ART uses the same trigger as LOOP/RANDOM
+            const desiredTrigger = new Map<string, boolean>();
 
-          // Apply UI sliders (userMorphs) - works in both REST and animations
-          // CRITICAL: This must run AFTER audio→morph mapping so userMorphs can override audio
-          for (const [name, val] of Object.entries(userMorphs)) {
-            if (!morphSlots.has(name)) continue;
-            setMorphByKey(name, clamp01(val));
+      for (const fk of FEATURE_KEYS) {
+        const targets = routing[fk];
+        if (!targets || targets.length === 0) continue;
+
+              // mapped = clamp01(raw * gain) - this is the final mapped value from audio pipeline
+              const mappedRaw = (f[fk] as number) * getGain(fk);
+              const mapped01 = clamp01(Number.isFinite(mappedRaw) ? mappedRaw : 0);
+              
+              // Use external trigger signal from PlayPage (same as LOOP/RANDOM uses)
+              const fkTrigger = featureTriggersRef.current?.[fk] === true;
+              
+              if (mapped01 <= 0) continue;
+
+        for (const uiKey of targets) {
+          if (userKeys.has(uiKey)) continue;
+
+          const profile = currentProfileRef.current;
+          const isMacro = profile?.macroMorphs?.[uiKey]?.length;
+          const resolvedKeys = resolveMorphKeys(uiKey);
+          if (resolvedKeys.length === 0) continue;
+
+          // For macros: store the macro key in desired/touched so we apply once with weight.
+          // For non-macros: store each resolved key (existing behavior).
+          const keysToAdd = isMacro ? [uiKey] : resolvedKeys;
+
+          for (const key of keysToAdd) {
+            const isSelected = resolvedKeys.some((rk) => selectedResolvedSet.has(rk));
+            if (selectedGateEnabled && !isSelected) {
+              if (process.env.NODE_ENV !== 'production' && DEV_LOGS) {
+                console.log('[SELECTED GATE] Skipping unselected morph:', key, 'from routing:', fk);
+              }
+              continue;
+            }
+
+            touched.add(key);
+            lastTouchAt.set(key, now);
+            const prev = desired.get(key) ?? 0;
+            desired.set(key, clamp01(prev + mapped01));
+            if (fkTrigger) desiredTrigger.set(key, true);
           }
+        }
+            }
+
+            // Apply with minimal visual smoothing (THIS IS THE LAST MILE)
+            // ART mode: holds peak value between triggers, alternates polarity
+            // Process all morphKeys that were touched, plus ART-targets that weren't touched (for hold)
+            // REVERTED: Don't filter allMorphKeys to only selected - process all touched + ART-targets
+            const allMorphKeys = new Set<string>();
+            for (const mk of touched) {
+              // SELECTED GATE: Only process morphs that are selected (fail-open if gate disabled)
+              if (selectedGateEnabled && !selectedResolvedSet.has(mk)) continue;
+              allMorphKeys.add(mk);
+            }
+            // Also include ART-targets that weren't touched (so they can hold their value)
+            for (const [mk, artState] of artMem.entries()) {
+              if (artState.isArtTarget) {
+                // SELECTED GATE: Only process morphs that are selected (fail-open if gate disabled)
+                if (selectedGateEnabled && !selectedResolvedSet.has(mk)) continue;
+                allMorphKeys.add(mk);
+              }
+            }
+            
+            for (const mk of allMorphKeys) {
+              if (userKeys.has(mk)) continue;
+              const isMacroKey = currentProfileRef.current?.macroMorphs?.[mk]?.length;
+              if (!morphSlots.has(mk) && !isMacroKey) continue; // Skip if not in mesh and not a macro
+              
+              // SELECTED GATE: Only process morphs that are selected (fail-open if gate disabled)
+              if (selectedGateEnabled && !selectedResolvedSet.has(mk)) continue;
+              
+              const isTouched = touched.has(mk);
+              
+              // Base value = the same value01 that drives the morph (after gain/clamp)
+              // If not touched, base = 0 (but ART-targets will override this)
+              const base = isTouched ? clamp01(desired.get(mk) ?? 0) : 0;
+              
+              let targetToSmooth: number;
+              
+              // Get or create ART state
+              // SELECTED GATE: Only process morphs that are selected (already gated above)
+              
+              let artState = artMem.get(mk);
+              if (!artState) {
+                artState = { peak: 0, polarity: 1, prevBase: 0, isArtTarget: false, artOwnerParamId: null };
+                artMem.set(mk, artState);
+              }
+              
+              // Determine if ART is enabled for this morphKey
+              let artEnabledNowForMk = false;
+              let artOwnerParamId: string | null = null;
+              
+              if (isTouched) {
+                // When touched: check routing to find which parameter drives this resolvedKey
+                // CRITICAL: Check if any UI key in routing resolves to this resolvedKey
+                for (const fk of FEATURE_KEYS) {
+                  const targets = routing[fk];
+                  if (!targets) continue;
+                  
+                  // Check if any UI key in targets resolves to this resolvedKey
+                  let matches = false;
+                  for (const uiKey of targets) {
+                    const resolved = resolveMorphKeys(uiKey);
+                    if (resolved.includes(mk)) {
+                      matches = true;
+                      break;
+                    }
+                  }
+                  if (!matches) continue;
+                  
+                  const paramId = FEATURE_KEY_TO_PARAMETER_ID[fk];
+                  if (paramId && parameterSettingsRef.current[paramId]?.art) {
+                    artEnabledNowForMk = true;
+                    artOwnerParamId = paramId;
+                    break;
+                  }
+                }
+                
+              } else {
+                // When not touched: use sticky membership (don't recalculate from routing)
+                // Check if ART is still enabled for the stored owner parameter
+                if (artState.isArtTarget && artState.artOwnerParamId) {
+                  const ownerSettings = parameterSettingsRef.current[artState.artOwnerParamId];
+                  artEnabledNowForMk = ownerSettings?.art === true;
+                } else {
+                  artEnabledNowForMk = false;
+                }
+              }
+              
+              // Edge detect: ART was enabled but is now disabled in settings - reset state immediately
+              // Only reset when we can prove ART is actually off (not just because mk wasn't touched)
+              if (artState.isArtTarget && !artEnabledNowForMk) {
+                // Verify ART is actually off in settings (not just routing context)
+                if (artState.artOwnerParamId) {
+                  const ownerSettings = parameterSettingsRef.current[artState.artOwnerParamId];
+                  if (!ownerSettings || !ownerSettings.art) {
+                    // ART was turned off in settings - reset state immediately
+                    artState.isArtTarget = false;
+                    artState.peak = 0;
+                    artState.polarity = 1;
+                    artState.prevBase = 0;
+                    artState.artOwnerParamId = null;
+                  }
+                } else {
+                  // No owner paramId stored, but isArtTarget is true - reset to be safe
+                  artState.isArtTarget = false;
+                  artState.peak = 0;
+                  artState.polarity = 1;
+                  artState.prevBase = 0;
+                }
+              }
+              
+              // Mark as ART-target if touched and ART is enabled (sticky flag)
+              // Store owner paramId when mk becomes ART-target
+              if (isTouched && artEnabledNowForMk) {
+                artState.isArtTarget = true;
+                if (artOwnerParamId) {
+                  artState.artOwnerParamId = artOwnerParamId;
+                }
+              }
+              
+              // ============================================================================
+              // ART WRITE GUARD: Block ART from writing to unselected morphs
+              // ============================================================================
+              // CRITICAL: Block ART write if morph is not selected (fail-open if gate disabled)
+              if (!isSelectedResolved(mk)) {
+                // ART tried to write to unselected morph - block and reset
+                artMem.delete(mk);
+                morphSmooth.delete(mk);
+                setMorphByKey(mk, 0);
+                
+                if (process.env.NODE_ENV !== 'production' && DEV_LOGS) {
+                  console.log('[ART] blocked write to unselected mk:', mk);
+                }
+                continue;
+              }
+              
+              // If this morphKey is an ART-target AND ART is currently enabled, use ART logic
+              // Critical: "hold when not touched" only applies when ART is actually active
+              if (artState.isArtTarget && artEnabledNowForMk) {
+                // ART mode: hold peak, alternate polarity on trigger
+                if (isTouched) {
+                  // Update peak (highest base value since last trigger)
+                  artState.peak = Math.max(artState.peak, base);
+                  
+                  // Use external trigger signal from PlayPage (same as LOOP/RANDOM uses)
+                  // This ensures ART uses the exact same trigger as LOOP/RANDOM
+                  const mkTrigger = desiredTrigger.get(mk) === true;
+                  
+                  if (mkTrigger) {
+                    // Flip polarity on trigger
+                    artState.polarity = (artState.polarity === 1 ? -1 : 1) as 1 | -1;
+                    // Reset peak to 0 for next interval (don't use base which might be spike/clamped/1.0)
+                    artState.peak = 0;
+                  }
+                  
+                  // Update prevBase for next frame
+                  artState.prevBase = base;
+                }
+                // If not touched: keep existing peak and polarity (hold behavior)
+                
+                // Calculate artTarget based on polarity
+                // Positive: artTarget = peak, Negative: artTarget = 0
+                targetToSmooth = artState.polarity === 1 ? artState.peak : 0;
+              } else {
+                // Normal mode: use base value directly
+                // (ART is either not enabled, or was just turned off and state was reset above)
+                targetToSmooth = base;
+              }
+              
+              // Apply same smoothing as before (unchanged)
+              const target = clamp01(targetToSmooth);
+              
+              // SELECTED GATE: Only process morphs that are selected (already gated above)
+              
+              const prevApplied = morphSmooth.get(mk) ?? 0;
+              const applied = prevApplied + (target - prevApplied) * SMOOTH;
+              
+              // Track for next frame
+              morphSmooth.set(mk, applied);
+              
+              // Update health check tracking
+              lastWriteAt.set(mk, now);
+              
+              // DEBUG: Log ART writes (top 5 per frame, throttled)
+              if (process.env.NODE_ENV !== 'production' && DEV_LOGS) {
+                if (!(window as any).__artDebugFrameCount) {
+                  (window as any).__artDebugFrameCount = 0;
+                  (window as any).__artDebugWrites = [];
+                }
+                (window as any).__artDebugFrameCount++;
+                if ((window as any).__artDebugFrameCount % 60 === 0) {
+                  const writes = (window as any).__artDebugWrites.slice(0, 5);
+                  console.log('[ART DEBUG] Top 5 writes:', writes);
+                  (window as any).__artDebugWrites = [];
+                } else {
+                  const slots = morphSlots.get(mk);
+                  if (slots && slots.length > 0) {
+                    const slot = slots[0];
+                    (window as any).__artDebugWrites.push({
+                      resolvedKey: mk,
+                      meshName: slot.mesh.name || 'unnamed',
+                      index: slot.index,
+                      value: clamp01(applied)
+                    });
+                  }
+                }
+              }
+              
+              // Apply to morph/bone
+              setMorphByKey(mk, clamp01(applied));
+            }
+
+            // ============================================================================
+            // DECAY PASS: Always fall back to 0 for morphs not in desired this frame
+            // ============================================================================
+            // This prevents "freeze" when morphs are deactivated or LOOP hops quickly
+            // Morphs that don't get contributions this frame will decay towards 0
+            // ============================================================================
+            for (const mk of morphSmooth.keys()) {
+              // Skip user sliders (they are always exempt)
+              if (userKeys.has(mk)) continue;
+              
+              // SELECTED GATE: Only decay morphs that are selected (fail-open if gate disabled)
+              if (selectedGateEnabled && !selectedResolvedSet.has(mk)) continue;
+              
+              // Skip if not in mesh and not a macro (macro keys drive targets via setMorphByKey)
+              const isMacroKey = currentProfileRef.current?.macroMorphs?.[mk]?.length;
+              if (!morphSlots.has(mk) && !isMacroKey) continue;
+              
+              // Skip if morph is in desired this frame (it's being actively driven)
+              if (desired.has(mk)) continue;
+              
+              // SELECTED GATE: Only process morphs that are selected (fail-open if gate disabled)
+              const isUnselected = selectedGateEnabled && !selectedResolvedSet.has(mk);
+              
+              // Skip if morph is an ART-target that's holding (ART handles its own decay)
+              // BUT: unselected morphs must always decay, even if they were ART-targets
+              if (!isUnselected) {
+                const artState = artMem.get(mk);
+                if (artState?.isArtTarget) continue;
+              }
+              
+              // Decay towards 0 (same constant for all modes)
+              const decaySmooth = SMOOTH;
+              const current = morphSmooth.get(mk) ?? 0;
+              const decayed = current + (0 - current) * decaySmooth;
+              
+              // If value is very small, set to 0 and delete to avoid accumulation
+              if (Math.abs(decayed) < 0.0005) {
+                morphSmooth.delete(mk);
+                // Update health check tracking (even when deleting)
+                lastWriteAt.set(mk, now);
+                setMorphByKey(mk, 0);
+              } else {
+                // Update smooth state and write to mesh
+                morphSmooth.set(mk, decayed);
+                setMorphByKey(mk, clamp01(decayed));
+              }
+            }
+
+            // Apply UI sliders (userMorphs) - works in both REST and animations
+            // CRITICAL: This must run AFTER audio→morph mapping so userMorphs can override audio
+            // BUT: Deselected/killed morphs must NEVER be written by sliders - deselection wins
+      for (const [name, val] of Object.entries(userMorphs)) {
+        const isMacro = currentProfileRef.current?.macroMorphs?.[name];
+        if (!morphSlots.has(name) && !isMacro) continue;
+
+        // SELECTED GATE: User sliders can only control selected morphs
+        // (Unselected morphs are reset to 0 before render)
+        // Note: userKeys are already exempt from selectedResolvedSet, so this is just for clarity
+        
+        setMorphByKey(name, clamp01(val));
+        
+        // Update health check tracking
+        lastWriteAt.set(name, now);
+      }
+
           
+          // ============================================================================
           // Debug: Log REST apply (throttled, dev-only)
           if (process.env.NODE_ENV !== 'production' && mode === REST_KEY) {
             // Use a simple frame counter (increment each frame, reset at 60)
@@ -1909,7 +3027,7 @@ const featRef = useRef<AudioFeatures>({
             }
             (window as any).__restDebugFrameCount++;
             
-            if ((window as any).__restDebugFrameCount % 60 === 0) {
+            if ((window as any).__restDebugFrameCount % 60 === 0 && DEV_LOGS) {
               const titsSlots = morphSlots.get('tits');
               const buttSlots = morphSlots.get('butt');
               const fitnessSlots = morphSlots.get('fitness');
@@ -2014,10 +3132,10 @@ const featRef = useRef<AudioFeatures>({
               
               // Top light: update position (position logic is separate from intensity)
               if (lightId === "Top") {
-                const cameraForward = new THREE.Vector3();
-                camera.getWorldDirection(cameraForward);
+      const cameraForward = new THREE.Vector3();
+      camera.getWorldDirection(cameraForward);
                 const topPos = getTopLightPosition(smoothed, { x: cameraForward.x, y: cameraForward.y, z: cameraForward.z });
-                top.position.set(topPos[0], topPos[1], topPos[2]);
+      top.position.set(topPos[0], topPos[1], topPos[2]);
               }
               
               // Keep light color white (no color/saturation/hue changes)
@@ -2057,36 +3175,21 @@ const featRef = useRef<AudioFeatures>({
                 scene.environment = null;
               }
               
-              // Enforce: disable material emissive (multiply by 0)
-              scene.traverse((obj) => {
-                if (obj instanceof THREE.Mesh && obj.material) {
-                  const materials = Array.isArray(obj.material) ? obj.material : [obj.material];
-                  for (const mat of materials) {
-                    if (mat instanceof THREE.MeshStandardMaterial || mat instanceof THREE.MeshPhysicalMaterial) {
-                      // Store original emissive intensity if not already stored
-                      if (!(mat as any).__originalEmissiveIntensity) {
-                        (mat as any).__originalEmissiveIntensity = (mat as any).emissiveIntensity || 1.0;
-                      }
-                      // Set emissive intensity to 0 when all lights are off
-                      (mat as any).emissiveIntensity = 0;
-                    }
-                  }
-                }
-              });
+              // Enforce: disable material emissive (use cached list instead of scene.traverse)
+              for (const { mesh, mats } of emissiveMeshesCache) {
+                if ((mesh.userData as any)?.__wireframeModeActive) continue;
+                for (const { mat } of mats) (mat as any).emissiveIntensity = 0;
+              }
             } else {
               // Restore original emissive intensity when lights are on
-              scene.traverse((obj) => {
-                if (obj instanceof THREE.Mesh && obj.material) {
-                  const materials = Array.isArray(obj.material) ? obj.material : [obj.material];
-                  for (const mat of materials) {
-                    if (mat instanceof THREE.MeshStandardMaterial || mat instanceof THREE.MeshPhysicalMaterial) {
-                      if ((mat as any).__originalEmissiveIntensity !== undefined) {
-                        (mat as any).emissiveIntensity = (mat as any).__originalEmissiveIntensity;
-                      }
-                    }
+              for (const { mesh, mats } of emissiveMeshesCache) {
+                if ((mesh.userData as any)?.__wireframeModeActive) continue;
+                for (const { mat } of mats) {
+                  if ((mat as any).__originalEmissiveIntensity !== undefined) {
+                    (mat as any).emissiveIntensity = (mat as any).__originalEmissiveIntensity;
                   }
                 }
-              });
+              }
             }
           }
           
@@ -2107,7 +3210,7 @@ const featRef = useRef<AudioFeatures>({
           }
 
           // DEBUG: Log render calls (throttled to every ~120 frames ≈ 2 seconds at 60fps)
-          if (typeof window !== "undefined" && process.env.NODE_ENV !== 'production') {
+          if (DEV_LOGS && typeof window !== "undefined") {
             const frameCount = (window as any).__renderFrameCount || 0;
             (window as any).__renderFrameCount = frameCount + 1;
             if (frameCount % 120 === 0) {
@@ -2128,26 +3231,209 @@ const featRef = useRef<AudioFeatures>({
             }
           }
           
+          // Apply unselected morph reset BEFORE render (deterministic: unselected = 0)
+          // FAIL-OPEN: Only run if Selected Gate is enabled (selectedResolvedSet is not empty)
+          if (selectedGateEnabled) {
+            applyUnselectedMorphReset(selectedResolvedSet);
+          }
+          
+          // ============================================================================
+          // HEALTH CHECK: Detect morphs that are selected but not reacting (DEV only)
+          // ============================================================================
+          // NOTE: This runs after apply, so desired/touched are from previous frame
+          // We track lastWriteAt/lastTouchAt to detect when morphs stop reacting
+          if (process.env.NODE_ENV !== 'production' && DEV_LOGS) {
+            const HEALTH_CHECK_THRESHOLD_MS = 2000; // 2 seconds
+            const AUDIO_THRESHOLD = 0.1; // Minimum audio level to expect reaction
+            
+            // Check if audio is active (any feature above threshold)
+            const f = featRef.current;
+            const hasActiveAudio = Math.max(
+              f.rms || 0,
+              f.low || 0,
+              f.mid || 0,
+              f.high || 0
+            ) > AUDIO_THRESHOLD;
+            
+            if (hasActiveAudio && selectedResolvedSet.size > 0) {
+              // Check each selected morph for health
+              for (const mk of selectedResolvedSet) {
+                const lastWrite = lastWriteAt.get(mk) ?? 0;
+                const lastTouch = lastTouchAt.get(mk) ?? 0;
+                const timeSinceWrite = now - lastWrite;
+                const timeSinceTouch = now - lastTouch;
+                
+                // If morph hasn't been written to in 2+ seconds but audio is active
+                if (timeSinceWrite > HEALTH_CHECK_THRESHOLD_MS) {
+                  // Gather health check data
+                  const slots = morphSlots.get(mk);
+                  const slotInfo = slots?.map(s => {
+                    const inf = s.mesh.morphTargetInfluences;
+                    const currentInfluence = (inf && inf[s.index] !== undefined) ? inf[s.index] : null;
+                    const isValidIndex = inf && s.index >= 0 && s.index < inf.length;
+                    return {
+                      meshName: s.mesh.name || 'unnamed',
+                      meshUuid: s.mesh.uuid.substring(0, 8),
+                      index: s.index,
+                      isValidIndex,
+                      currentInfluence,
+                      influencesLength: inf?.length ?? 0,
+                    };
+                  }) || [];
+                  
+                  const inArtMem = artMem.has(mk);
+                  const inMorphSmooth = morphSmooth.has(mk);
+                  const artState = artMem.get(mk);
+                  const smoothValue = morphSmooth.get(mk);
+                  
+                  // Check if it was skipped by guards
+                  const wasSkippedByGate = selectedGateEnabled && !selectedResolvedSet.has(mk);
+                  const isKilled = killedMorphsRef.current.has(mk);
+                  const isForceZero = forceZeroRef.current.has(mk);
+                  const isLocked = deselectedLockRef.current.has(mk);
+                  
+                  // Log health check (throttled to once per morph per 10 seconds)
+                  const healthCheckKey = `__healthCheck_${mk}`;
+                  const lastHealthCheck = (window as any)[healthCheckKey] ?? 0;
+                  if (now - lastHealthCheck > 10000) {
+                    console.warn('[HEALTH CHECK] Morph not reacting:', {
+                      morphKey: mk,
+                      isSelected: true,
+                      existsInMorphSlots: morphSlots.has(mk),
+                      slotInfo,
+                      inArtMem,
+                      inMorphSmooth,
+                      artState: artState ? {
+                        isArtTarget: artState.isArtTarget,
+                        peak: artState.peak,
+                        polarity: artState.polarity,
+                      } : null,
+                      smoothValue,
+                      timeSinceWrite: Math.round(timeSinceWrite),
+                      timeSinceTouch: Math.round(timeSinceTouch),
+                      wasSkippedByGate,
+                      isKilled,
+                      isForceZero,
+                      isLocked,
+                      currentInfluence: slotInfo[0]?.currentInfluence ?? null,
+                    });
+                    (window as any)[healthCheckKey] = now;
+                  }
+                }
+              }
+            }
+          }
+          
+          // Camera preset: save/restore per-preset state; lerp only when user just clicked a preset (editor only)
+          if (!isCanvasOnly && controls) {
+            const FOV_50MM = 40;
+            const DEFAULT_PRESETS: Record<string, { pos: { x: number; y: number; z: number }; targetY: number }> = {
+              cam1: { pos: { x: 0, y: 1.25, z: 3.2 }, targetY: 0.9 },
+              cam2: { pos: { x: 0, y: 1.42, z: 1.0 }, targetY: 1.3 },
+              cam3: { pos: { x: 0, y: 1.46, z: 0.4 }, targetY: 1.46 },
+            };
+
+            if (presetToSaveRef.current) {
+              const key = presetToSaveRef.current;
+              savedCameraStateRef.current[key] = {
+                position: { x: camera.position.x, y: camera.position.y, z: camera.position.z },
+                target: { x: controls.target.x, y: controls.target.y, z: controls.target.z },
+                fov: camera instanceof THREE.PerspectiveCamera ? camera.fov : FOV_50MM,
+              };
+              presetToSaveRef.current = null;
+            }
+
+            const cam = activeCamRef.current;
+            const shouldLerp = lastPresetReachedRef.current !== cam;
+            const saved = savedCameraStateRef.current[cam];
+            const defaultPreset = DEFAULT_PRESETS[cam];
+            const targetPos = saved
+              ? saved.position
+              : defaultPreset
+                ? { x: defaultPreset.pos.x, y: defaultPreset.pos.y, z: defaultPreset.pos.z }
+                : null;
+            const targetLook = saved
+              ? saved.target
+              : defaultPreset
+                ? { x: 0, y: defaultPreset.targetY, z: 0 }
+                : null;
+            const targetFov = saved ? saved.fov : FOV_50MM;
+
+            if (targetPos && targetLook && shouldLerp) {
+              camera.position.set(targetPos.x, targetPos.y, targetPos.z);
+              controls.target.set(targetLook.x, targetLook.y, targetLook.z);
+              if (camera instanceof THREE.PerspectiveCamera) {
+                camera.fov = targetFov;
+                camera.updateProjectionMatrix();
+              }
+              controls.update();
+              lastPresetReachedRef.current = cam;
+            }
+          }
+          
+          if (gltfRoot) updateEyePupilGlow(gltfRoot, bloomPass, dt); else updateEyePupilGlow(null, bloomPass, dt);
           // CRITICAL: Always render (for both REST and animations)
-          renderer.render(scene, camera);
+          composer.render();
+          lastPolygonCount = renderer.info.render.triangles || 0;
+          renderer.info.reset();
         } // End of if (mixer && gltfRoot) - update pipeline
       } // End of if (gltfRoot) - animation handling
       
       // CRITICAL: Always render, even if conditions above aren't met
       // This prevents white/pink canvas when model isn't loaded yet
       if (!gltfRoot || !mixer || !activeAction || !animOnRef.current) {
-        renderer.render(scene, camera);
+        // Build selectedResolvedSet for unselected reset (even when model not loaded)
+        const selectedResolvedSetForReset = new Set<string>();
+        const userMorphsForReset = userMorphsRef.current ?? {};
+        const userKeysForReset = new Set(Object.keys(userMorphsForReset));
+        for (const uiKey of (selectedMorphKeysRef.current ?? [])) {
+          if (userKeysForReset.has(uiKey)) continue;
+          const resolved = resolveMorphKeys(uiKey);
+          for (const resolvedKey of resolved) {
+            if (morphSlots.has(resolvedKey)) {
+              selectedResolvedSetForReset.add(resolvedKey);
+            }
+          }
+        }
+        // FAIL-OPEN: Only apply reset if Selected Gate is enabled
+        if (selectedResolvedSetForReset.size > 0) {
+          applyUnselectedMorphReset(selectedResolvedSetForReset);
+        }
+        if (gltfRoot) updateEyePupilGlow(gltfRoot, bloomPass, dt); else updateEyePupilGlow(null, bloomPass, dt);
+        composer.render();
+        lastPolygonCount = renderer.info.render.triangles || 0;
+        renderer.info.reset();
       }
     } catch (error) {
         // Never let animate loop crash - always continue rendering
         console.error("[RendererCanvas] Error in animate loop:", error);
         try {
-          renderer.render(scene, camera);
+          // Build selectedResolvedSet for unselected reset (even in error case)
+          const selectedResolvedSetForReset = new Set<string>();
+          const userMorphsForReset = userMorphsRef.current ?? {};
+          const userKeysForReset = new Set(Object.keys(userMorphsForReset));
+          for (const uiKey of (selectedMorphKeysRef.current ?? [])) {
+            if (userKeysForReset.has(uiKey)) continue;
+            const resolved = resolveMorphKeys(uiKey);
+            for (const resolvedKey of resolved) {
+              if (morphSlots.has(resolvedKey)) {
+                selectedResolvedSetForReset.add(resolvedKey);
+              }
+            }
+          }
+          // FAIL-OPEN: Only apply reset if Selected Gate is enabled
+          if (selectedResolvedSetForReset.size > 0) {
+            applyUnselectedMorphReset(selectedResolvedSetForReset);
+          }
+          if (gltfRoot) updateEyePupilGlow(gltfRoot, bloomPass, 1 / 60); else updateEyePupilGlow(null, bloomPass, 1 / 60);
+          composer.render();
+          lastPolygonCount = renderer.info.render.triangles || 0;
+          renderer.info.reset();
         } catch (renderError) {
           console.error("[RendererCanvas] Error in renderer.render():", renderError);
         }
       }
-      
+
       // Always schedule next frame, even if there was an error
       rafId = requestAnimationFrame(animate);
     };
@@ -2161,38 +3447,43 @@ const featRef = useRef<AudioFeatures>({
       camera.updateProjectionMatrix();
       renderer.setSize(w, h);
       renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+      composer.setSize(w, h);
+      composer.setPixelRatio(renderer.getPixelRatio());
+      bloomPass.resolution.set(w, h);
       setDbg((d) => ({ ...d, w, h, last: `resize ${w}x${h}` }));
     };
 
     window.addEventListener("resize", onResize);
 
-      return () => {
-        cancelAnimationFrame(rafId);
-        window.removeEventListener("resize", onResize);
-        controls?.dispose();
+    return () => {
+      cancelAnimationFrame(rafId);
+      window.removeEventListener("resize", onResize);
+      controls?.dispose();
         
         // Cleanup render state sync
         renderStatePublisher?.destroy();
         renderStateSubscriber?.destroy();
 
-        if (mixer) {
-          mixer.stopAllAction();
-          mixer = null;
-          activeAction = null;
-        }
+      if (mixer) {
+        mixer.stopAllAction();
+        mixer = null;
+        activeAction = null;
+      }
 
-        if (gltfRoot) {
-          characterGroup.remove(gltfRoot);
-          disposeObject(gltfRoot);
-          gltfRoot = null;
-        }
+      if (gltfRoot) {
+        characterGroup.remove(gltfRoot);
+        disposeObject(gltfRoot);
+        gltfRoot = null;
+        emissiveMeshesCache = [];
+        gltfRootForBoneLookupRef.current = null;
+      }
 
-        scene.remove(characterGroup);
+      scene.remove(characterGroup);
 
-        renderer.dispose();
-        renderer.domElement.remove();
-      };
-  }, [enableOrbitControls, isCanvasOnly, logMorphTargets, modelUrl, selectedAvatarId, targetHeight, selectedAnimation]);
+      renderer.dispose();
+      renderer.domElement.remove();
+    };
+  }, [enableOrbitControls, isCanvasOnly, logMorphTargets, modelUrl, selectedAvatarId, targetHeight]);
 
   return (
     <div
@@ -2230,6 +3521,10 @@ const featRef = useRef<AudioFeatures>({
         </div>
         <div style={{ opacity: 0.75, marginTop: 6, wordBreak: "break-all" }}>url: {dbg.url}</div>
         <div style={{ opacity: 0.6, marginTop: 6 }}>last: {dbg.last}</div>
+        <div style={{ opacity: 0.75, marginTop: 6, display: "flex", justifyContent: "space-between", gap: 12 }}>
+          <span>FPS: {dbg.fps}</span>
+          <span>POLYGON: {dbg.polygons.toLocaleString()}</span>
+        </div>
         {dbg.phase === "ERROR" && dbg.err ? (
           <div style={{ opacity: 0.95, marginTop: 8, color: "rgba(255,78,66,1)" }}>err: {dbg.err}</div>
         ) : null}

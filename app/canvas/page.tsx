@@ -1,155 +1,200 @@
 "use client";
 
-import React, { useEffect, useState } from "react";
-import RendererCanvas from "../../components/RendererCanvas";
-import type { AudioFeatures } from "../../components/AudioController";
-import { getStoredAvatarId } from "../../lib/avatars/avatarStorage";
-import { AVATAR_REGISTRY, getDefaultAvatar, loadAvatarRegistry, type AvatarEntry } from "../../lib/avatars/avatarRegistry";
+import React, { useEffect, useRef, useState } from "react";
 
-// State sync using BroadcastChannel (works across windows/tabs)
-const CANVAS_STATE_CHANNEL = "canvas-state-sync";
+const PRESENT_FPS = 60;
+const streamActive = true; // Syphon: when stream=1 we always use setInterval so present isn't throttled
 
-type CanvasState = {
-  avatarFeatures: AudioFeatures;
-  activeAvatarId: string;
-  selectedAvatarId: string;
-  featureToMorph: Partial<Record<keyof AudioFeatures, string[]>>;
-  morphIntensity: { tits: number; butt: number; fitness: number };
-  selectedAnimation: string;
-  animationSpeed: number;
-  filmicOn?: boolean;
-};
-
-const ZERO_FEATURES: AudioFeatures = {
-  rms: 0,
-  low: 0,
-  mid: 0,
-  high: 0,
-  centroid: 0,
-  spread: 0,
-  flux: 0,
-  onset: 0,
-  onsetLow: 0,
-  onsetHigh: 0,
-  zcr: 0,
-  envelope: 0,
-};
-
+/**
+ * Canvas Only Page – thin clone for Syphon. Zero UI, minimal CPU: receive frame, blit.
+ * Keep-alive (AudioContext + Web Locks) reduces browser background throttling so output doesn't freeze.
+ */
 export default function CanvasOnlyPage() {
-  const [avatarOptions, setAvatarOptions] = useState<AvatarEntry[]>(AVATAR_REGISTRY);
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const [streamMode, setStreamMode] = useState(false);
 
   useEffect(() => {
-    let cancelled = false;
-    loadAvatarRegistry()
-      .then((list) => {
-        if (cancelled) return;
-        setAvatarOptions(list);
-      })
-      .catch(() => {});
-    return () => {
-      cancelled = true;
+    const params = new URLSearchParams(window.location.search);
+    setStreamMode(params.get("stream") === "1");
+  }, []);
+
+  useEffect(() => {
+    if (!streamMode || !canvasRef.current) return;
+
+    const canvas = canvasRef.current;
+    const ctx = canvas.getContext("2d", { alpha: false });
+    if (!ctx) return;
+
+    // Crisp 1:1 and when browser scales; high quality only when downscaling
+    ctx.imageSmoothingEnabled = false;
+
+    let lastFrameCanvas: HTMLCanvasElement | null = null;
+    let intervalId = 0;
+    let framesReceivedInPeriod = 0;
+    let debugIntervalId = 0;
+
+    // --- Keep-alive: reduce background throttling ---
+    let audioContext: AudioContext | null = null;
+    let silentOscillator: OscillatorNode | null = null;
+    const resumeAudio = () => {
+      if (audioContext?.state === "suspended") {
+        audioContext.resume().catch(() => {});
+      }
     };
-  }, []);
-
-  const [state, setState] = useState<CanvasState>({
-    avatarFeatures: ZERO_FEATURES,
-    activeAvatarId: getDefaultAvatar().id,
-    selectedAvatarId: getDefaultAvatar().id,
-    featureToMorph: {},
-    morphIntensity: { tits: 0, butt: 0, fitness: 0 },
-    selectedAnimation: "__REST__",
-    animationSpeed: 1.0,
-    filmicOn: false,
-  });
-
-  // Load initial state from localStorage (fallback)
-  useEffect(() => {
-    const stored = getStoredAvatarId();
-    if (stored) {
-      setState((prev) => ({
-        ...prev,
-        activeAvatarId: stored,
-        selectedAvatarId: stored,
-      }));
-    }
-  }, []);
-
-  // Listen for state updates from main window via BroadcastChannel
-  useEffect(() => {
-    let channel: BroadcastChannel | null = null;
-    
     try {
-      channel = new BroadcastChannel(CANVAS_STATE_CHANNEL);
-      
-      channel.onmessage = (event) => {
-        const newState = event.data as CanvasState;
-        if (newState) {
-          setState(newState);
+      const AC = typeof window !== "undefined" ? window.AudioContext : null;
+      if (AC) {
+        audioContext = new AC();
+        const gain = audioContext.createGain();
+        gain.gain.value = 0;
+        gain.connect(audioContext.destination);
+        silentOscillator = audioContext.createOscillator();
+        silentOscillator.frequency.value = 0;
+        silentOscillator.connect(gain);
+        silentOscillator.start(0);
+        if (audioContext.state === "suspended") {
+          window.addEventListener("focus", resumeAudio, { once: true });
+          window.addEventListener("click", resumeAudio, { once: true });
+          audioContext.resume().catch(() => {});
         }
-      };
-    } catch (err) {
-      console.warn("[CanvasOnly] BroadcastChannel not supported, using localStorage fallback", err);
+      }
+    } catch {
+      // no AudioContext
     }
 
-    // Fallback: poll localStorage if BroadcastChannel fails
-    const pollInterval = setInterval(() => {
-      try {
-        const stored = localStorage.getItem("canvas-state-sync");
-        if (stored) {
-          const parsed = JSON.parse(stored);
-          if (parsed && parsed.timestamp) {
-            setState((prev) => {
-              // Only update if timestamp is newer (simple version check)
-              const storedState = parsed.state as CanvasState;
-              if (storedState) {
-                return storedState;
-              }
-              return prev;
-            });
-          }
-        }
-      } catch (err) {
-        // Ignore parse errors
+    if (typeof navigator !== "undefined" && navigator.locks?.request) {
+      navigator.locks.request("canvas-only-keepalive", () => new Promise(() => {})).catch(() => {});
+    }
+
+    // Worker-driven present: worker thread is often throttled less than main in background
+    let worker: Worker | null = null;
+    const workerCode = `setInterval(() => postMessage('tick'), ${Math.round(1000 / PRESENT_FPS)});`;
+    try {
+      const blob = new Blob([workerCode], { type: "application/javascript" });
+      worker = new Worker(URL.createObjectURL(blob));
+      worker.onmessage = () => present();
+    } catch {
+      worker = null;
+    }
+
+    const present = () => {
+      if (!lastFrameCanvas || !ctx) return;
+      const c = canvasRef.current;
+      if (!c || c.width !== lastFrameCanvas.width || c.height !== lastFrameCanvas.height) return;
+      ctx.drawImage(lastFrameCanvas, 0, 0);
+    };
+
+    const logScheduler = (resetFrames = false) => {
+      if (process.env.NODE_ENV !== "production") {
+        const hidden = typeof document !== "undefined" ? document.hidden : false;
+        const focus = typeof document !== "undefined" ? document.hasFocus() : false;
+        console.log("[canvas-only] scheduler = interval, hidden=" + hidden + ", focus=" + focus + ", framesReceived/s=" + framesReceivedInPeriod);
+        if (resetFrames) framesReceivedInPeriod = 0;
       }
-    }, 100); // Poll every 100ms
+    };
+
+    const onVisibilityChange = () => { logScheduler(false); };
+    const onFocus = () => { logScheduler(false); resumeAudio(); };
+    const onBlur = () => { logScheduler(false); };
+
+    const onMessage = (event: MessageEvent) => {
+      if (event.data?.type !== "canvas-frame" || !event.data?.bitmap) return;
+      if (event.origin !== window.location.origin) return;
+      framesReceivedInPeriod++;
+      const bitmap = event.data.bitmap as ImageBitmap;
+      const w = bitmap.width;
+      const h = bitmap.height;
+      if (w <= 0 || h <= 0) {
+        bitmap.close();
+        return;
+      }
+      if (canvas.width !== w || canvas.height !== h) {
+        canvas.width = w;
+        canvas.height = h;
+        if (lastFrameCanvas) lastFrameCanvas.width = w;
+        if (lastFrameCanvas) lastFrameCanvas.height = h;
+      }
+      if (!lastFrameCanvas) lastFrameCanvas = document.createElement("canvas");
+      lastFrameCanvas.width = w;
+      lastFrameCanvas.height = h;
+      const offCtx = lastFrameCanvas.getContext("2d", { alpha: false });
+      // Zero-lag: draw new frame to screen first, then update buffer for interval fallback
+      ctx.drawImage(bitmap, 0, 0);
+      if (offCtx) offCtx.drawImage(bitmap, 0, 0);
+      bitmap.close();
+    };
+
+    window.addEventListener("message", onMessage);
+    if (typeof document !== "undefined") {
+      document.addEventListener("visibilitychange", onVisibilityChange);
+      window.addEventListener("focus", onFocus);
+      window.addEventListener("blur", onBlur);
+      if (process.env.NODE_ENV !== "production") {
+        debugIntervalId = window.setInterval(() => logScheduler(true), 1000);
+      }
+    }
+
+    if (streamActive) {
+      intervalId = window.setInterval(present, 1000 / PRESENT_FPS);
+      if (process.env.NODE_ENV !== "production") {
+        console.log("[canvas-only] scheduler = interval (stream active), hidden=" + (typeof document !== "undefined" ? document.hidden : false) + ", focus=" + (typeof document !== "undefined" ? document.hasFocus() : false));
+      }
+    }
 
     return () => {
-      if (channel) {
-        channel.close();
+      if (worker) {
+        worker.terminate();
+        worker = null;
       }
-      clearInterval(pollInterval);
+      try {
+        silentOscillator?.stop();
+      } catch {}
+      window.removeEventListener("message", onMessage);
+      if (typeof document !== "undefined") {
+        document.removeEventListener("visibilitychange", onVisibilityChange);
+        window.removeEventListener("focus", onFocus);
+        window.removeEventListener("blur", onBlur);
+        if (debugIntervalId) clearInterval(debugIntervalId);
+      }
+      if (intervalId) clearInterval(intervalId);
     };
-  }, []);
+  }, [streamMode]);
 
-  const activeAvatar =
-    avatarOptions.find((a) => a.id === state.activeAvatarId) || getDefaultAvatar();
+  if (!streamMode) {
+    return (
+      <div
+        style={{
+          width: "100vw",
+          height: "100vh",
+          display: "flex",
+          alignItems: "center",
+          justifyContent: "center",
+          background: "#000",
+          color: "#888",
+          fontFamily: "monospace",
+          fontSize: 14,
+        }}
+      >
+        Open from main window via Canvas Only button
+      </div>
+    );
+  }
 
   return (
-    <div style={{ width: "100vw", height: "100vh", margin: 0, padding: 0, overflow: "hidden" }}>
-      <RendererCanvas
-        modelUrl={activeAvatar.modelUrl}
-        selectedAvatarId={state.selectedAvatarId}
-        features={state.avatarFeatures}
-        targetHeight={1.6}
-        positionOffset={[0, 0, 0]}
-        enableAnimation={true}
-        enableAutoRotate={false}
-        enableOrbitControls={false}
-        isCanvasOnly={true}
-        featureToMorph={state.featureToMorph}
-        featureGain={{}}
-        morphIntensity={state.morphIntensity}
-        disableDefaultRoutingWhenEmpty={true}
-        selectedAnimation={state.selectedAnimation}
-        animationSpeed={state.animationSpeed}
-        restFreezeToken={0}
-        lightConfigs={{}}
-        audioFeatures={state.avatarFeatures}
-        computedParameters={{}}
-        lightingIntensity={0}
-        lightingMood={0}
-        filmicOn={state.filmicOn ?? false}
-      />
-    </div>
+    <canvas
+      ref={canvasRef}
+      style={{
+        display: "block",
+        width: "100vw",
+        height: "100vh",
+        margin: 0,
+        padding: 0,
+        background: "#000",
+        objectFit: "contain",
+        objectPosition: "center",
+      }}
+      width={1}
+      height={1}
+    />
   );
 }

@@ -6,6 +6,7 @@ type VuMeterProps = {
   label: string;
   value: number; // 0..1 normalized OR 0..100 linear value (will be normalized to 0-100)
   isIntensity?: boolean; // true for INTENSITY (more aggressive), false for MOOD (calmer)
+  active?: boolean; // when false, needle sinks to 0
 };
 
 /**
@@ -21,17 +22,21 @@ type VuMeterProps = {
  * IMPORTANT: Values are linear 0-100, NOT decibels. Scale shows 0-100.
  * Only the needle indicates the value; no inner fill.
  */
-export default function VuMeter({ label, value, isIntensity = false }: VuMeterProps) {
+export default function VuMeter({ label, value, isIntensity = false, active = true }: VuMeterProps) {
   // Normalize input: if value is 0..1, scale to 0..100; if already 0..100, use as-is
   const normalizedInput = value > 1.0 ? value : value * 100;
-  
+
+  // Target value in a ref so the RAF loop doesn't restart on every prop change (avoids needle jitter)
+  const targetValueRef = useRef(normalizedInput);
+  targetValueRef.current = normalizedInput;
+
   // Needle motion only (fast with inertia)
   const [needleValue, setNeedleValue] = useState(0);
   const needleVelocityRef = useRef(0);
   const lastUpdateRef = useRef<number>(performance.now());
   const animationFrameRef = useRef<number | null>(null);
 
-  // Mechanical motion: needle (fast with inertia)
+  // Mechanical motion: single continuous RAF loop; reads target from ref so we don't restart on every value change
   useEffect(() => {
     const update = () => {
       const now = performance.now();
@@ -43,49 +48,59 @@ export default function VuMeter({ label, value, isIntensity = false }: VuMeterPr
         return;
       }
 
-      const clampedValue = Math.max(0, Math.min(100, normalizedInput));
-      
+      const desired = active ? targetValueRef.current : 0;
+      const clampedValue = Math.max(0, Math.min(100, desired));
+
       // Motion parameters: INTENSITY is more aggressive, MOOD is calmer
       const needleAttackHz = isIntensity ? 15.0 : 10.0; // Needle attack (faster)
       const needleReleaseHz = isIntensity ? 2.0 : 1.5; // Needle release
       const needleDamping = isIntensity ? 0.85 : 0.90; // Needle inertia damping
       const needleOvershootFactor = isIntensity ? 0.10 : 0.06; // Needle overshoot
-      
-      // Needle: faster, with inertia and overshoot
+
+      // Needle: faster, with inertia and overshoot; max 10% per second so it doesn't jump
+      const MAX_NEEDLE_RATE_PER_SEC = 10; // 10 units (10%) per second on 0–100 scale
+      const maxStep = MAX_NEEDLE_RATE_PER_SEC * dt;
+
       setNeedleValue((prev) => {
         const target = clampedValue;
         const error = target - prev;
         const isRising = error > 0;
-        
+
         // Spring-damper system for mechanical feel
         const hz = isRising ? needleAttackHz : needleReleaseHz;
         const springForce = error * (2 * Math.PI * hz) ** 2;
-        
+
         // Update velocity
         needleVelocityRef.current = needleVelocityRef.current * needleDamping + springForce * dt;
-        
+
         // Apply exponential smoothing with velocity contribution
         const alpha = 1.0 - Math.exp(-2 * Math.PI * hz * Math.max(0.0005, dt));
         let newValue = prev + error * alpha;
-        
+
         // Add velocity contribution for inertia
         newValue += needleVelocityRef.current * dt;
-        
+
         // Overshoot on rising peaks
         if (isRising && error > 10) {
           const overshoot = error * needleOvershootFactor;
           newValue = Math.min(newValue, target + overshoot);
         }
-        
+
         // Gentle settling when very close to target
         if (Math.abs(error) < 0.5) {
           newValue = prev + (target - prev) * 0.2;
           needleVelocityRef.current *= 0.9; // Dampen velocity when settling
         }
-        
-        // Clamp
+
+        // Clamp to 0–100
         newValue = Math.max(0, Math.min(100, newValue));
-        
+
+        // Limit rate: max 10% per second so needle doesn't jump
+        const step = newValue - prev;
+        const clampedStep = Math.max(-maxStep, Math.min(maxStep, step));
+        newValue = prev + clampedStep;
+        needleVelocityRef.current = clampedStep / dt; // keep velocity in sync with actual motion
+
         return newValue;
       });
 
@@ -99,7 +114,7 @@ export default function VuMeter({ label, value, isIntensity = false }: VuMeterPr
         cancelAnimationFrame(animationFrameRef.current);
       }
     };
-  }, [normalizedInput, isIntensity]);
+  }, [isIntensity, active]); // Only restart loop when isIntensity or active changes, not on every value change
 
   // Avoid SSR/client hydration mismatches from tiny float differences (Node vs browser Math trig).
   // Round SVG coordinates to a stable precision.
@@ -164,15 +179,15 @@ export default function VuMeter({ label, value, isIntensity = false }: VuMeterPr
     tickMinor: string;
     bg: string;
   }>({
-    arc0: "rgba(200,160,100,0.4)",
-    arc50: "rgba(240,235,220,0.6)",
-    arc100: "rgba(255,120,80,0.6)",
-    needle: "rgba(255,240,220,0.95)",
-    label: "rgba(200,190,175,0.6)",
-    value: "rgba(240,235,220,0.8)",
-    tickMajor: "rgba(240,235,220,0.5)",
-    tickMinor: "rgba(200,180,150,0.3)",
-    bg: "#07070a",
+    arc0: "rgba(120, 120, 120, 0.4)",
+    arc50: "rgba(180, 180, 180, 0.6)",
+    arc100: "rgba(220, 220, 220, 0.8)",
+    needle: "rgba(240, 240, 240, 0.95)",
+    label: "rgba(160, 160, 160, 0.7)",
+    value: "rgba(220, 220, 220, 0.9)",
+    tickMajor: "rgba(180, 180, 180, 0.5)",
+    tickMinor: "rgba(120, 120, 120, 0.3)",
+    bg: "rgba(15, 15, 18, 0.95)",
   });
   
   const arcGradientId = `arcGradient-${label.replace(/\s+/g, '-')}`;
@@ -189,15 +204,15 @@ export default function VuMeter({ label, value, isIntensity = false }: VuMeterPr
     
     const updateThemeColors = () => {
       setThemeColors({
-        arc0: getCSSVar("--vu-arc-color-0", "rgba(200,160,100,0.4)"),
-        arc50: getCSSVar("--vu-arc-color-50", "rgba(240,235,220,0.6)"),
-        arc100: getCSSVar("--vu-arc-color-100", "rgba(255,120,80,0.6)"),
-        needle: getCSSVar("--vu-needle-color", "rgba(255,240,220,0.95)"),
-        label: getCSSVar("--vu-label-color", "rgba(200,190,175,0.6)"),
-        value: getCSSVar("--vu-value-color", "rgba(240,235,220,0.8)"),
-        tickMajor: getCSSVar("--vu-tick-color-major", "rgba(240,235,220,0.5)"),
-        tickMinor: getCSSVar("--vu-tick-color-minor", "rgba(200,180,150,0.3)"),
-        bg: getCSSVar("--vu-bg", "#07070a"),
+        arc0: getCSSVar("--vu-arc-color-0", "rgba(120, 120, 120, 0.4)"),
+        arc50: getCSSVar("--vu-arc-color-50", "rgba(180, 180, 180, 0.6)"),
+        arc100: getCSSVar("--vu-arc-color-100", "rgba(220, 220, 220, 0.8)"),
+        needle: getCSSVar("--vu-needle-color", "rgba(240, 240, 240, 0.95)"),
+        label: getCSSVar("--vu-label-color", "rgba(160, 160, 160, 0.7)"),
+        value: getCSSVar("--vu-value-color", "rgba(220, 220, 220, 0.9)"),
+        tickMajor: getCSSVar("--vu-tick-color-major", "rgba(180, 180, 180, 0.5)"),
+        tickMinor: getCSSVar("--vu-tick-color-minor", "rgba(120, 120, 120, 0.3)"),
+        bg: getCSSVar("--vu-bg", "rgba(15, 15, 18, 0.95)"),
       });
     };
     
@@ -404,9 +419,10 @@ export default function VuMeter({ label, value, isIntensity = false }: VuMeterPr
         }}
       >
         <div
+          className="vu-meter-label"
           style={{
-            fontSize: 9,
-            fontWeight: 500,
+            fontSize: 14,
+            fontWeight: 200,
             fontFamily: "monospace",
             color: themeColors.label,
             textTransform: "uppercase",
@@ -419,7 +435,7 @@ export default function VuMeter({ label, value, isIntensity = false }: VuMeterPr
         {/* Live value display (0-100 integer) */}
         <div
           style={{
-            fontSize: 10,
+            fontSize: 14,
             fontWeight: 600,
             fontFamily: "monospace",
             color: themeColors.value,
