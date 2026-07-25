@@ -518,6 +518,23 @@ const onsetPulseRef = useRef({
       if (process.env.NODE_ENV !== "production") console.warn("[AudioController] teardownSource disconnect", e);
     }
     sourceNodeRef.current = null;
+    analyserHotRef.current = null;
+    analyserLightRef.current = null;
+    analysisGainRef.current = null;
+    lightInputTrimGainRef.current = null;
+    lightAgcGainRef.current = null;
+
+    // Null analyser buffer refs so they are reallocated on next start (avoids stale refs / leaks)
+    timeDataHotRef.current = null;
+    freqDataHotRef.current = null;
+    prevMagHotRef.current = null;
+    prevMagLowHotRef.current = null;
+    prevMagHighHotRef.current = null;
+    timeDataLightRef.current = null;
+    freqDataLightRef.current = null;
+    prevMagLightRef.current = null;
+    lastTsRef.current = 0;
+    lastSpectrumDrawRef.current = 0;
 
     const ms = mediaStreamRef.current;
     if (ms) ms.getTracks().forEach((t) => t.stop());
@@ -1190,31 +1207,16 @@ const onsetPulseRef = useRef({
     await teardownSource();
   }, [teardownSource]);
 
-  // Start tick loop on mount (needed for decay when stopped)
+  // Unmount: single cleanup flow – teardownSource() does all node disconnect + ref nulling; we only close context here
   useEffect(() => {
     return () => {
       teardownSource();
-      try {
-        sourceNodeRef.current?.disconnect();
-        analyserHotRef.current?.disconnect();
-        analyserLightRef.current?.disconnect();
-        lightInputTrimGainRef.current?.disconnect();
-        lightAgcGainRef.current?.disconnect();
-        analysisGainRef.current?.disconnect();
-      } catch (e) {
-        if (process.env.NODE_ENV !== "production") console.warn("[AudioController] unmount disconnect", e);
-      }
       try {
         ctxRef.current?.close();
       } catch (e) {
         if (process.env.NODE_ENV !== "production") console.warn("[AudioController] unmount ctx.close", e);
       }
       ctxRef.current = null;
-      sourceNodeRef.current = null;
-      analyserHotRef.current = null;
-      analyserLightRef.current = null;
-      lightInputTrimGainRef.current = null;
-      lightAgcGainRef.current = null;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
@@ -1233,8 +1235,8 @@ const onsetPulseRef = useRef({
       : deviceOptions.find((d) => d.id === selectedDeviceId)?.label ?? selectedDeviceId;
 
   return (
-    <div style={{ display: "grid", gap: 8, paddingTop: 15, paddingBottom: 15, paddingLeft: 10, paddingRight: 10 }}>
-      <div style={{ fontWeight: 200, fontSize: 14, textAlign: "center", opacity: 0.9, marginBottom: 6, flexShrink: 0, color: "rgba(224, 224, 224, 1)" }}>
+    <div style={{ display: "grid", gap: 6, paddingTop: 8, paddingBottom: 8, paddingLeft: 10, paddingRight: 10 }}>
+      <div style={{ fontWeight: 200, fontSize: 13, textAlign: "center", opacity: 0.9, marginBottom: 2, flexShrink: 0, color: "rgba(224, 224, 224, 1)" }}>
         {selectedLabel}
       </div>
       <audio ref={audioElRef} src={demoUrl} preload="auto" />
@@ -1261,7 +1263,7 @@ const onsetPulseRef = useRef({
       </div>
 
       <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-        <div className="audio-controls-row" style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "nowrap" }}>
+        <div className="audio-controls-row" style={{ display: "flex", gap: 6, alignItems: "center", flexWrap: "nowrap" }}>
           <button
             type="button"
             disabled={false}
@@ -1270,7 +1272,7 @@ const onsetPulseRef = useRef({
               else await start();
             }}
             style={{
-              padding: "8px 12px",
+              padding: "5px 10px",
               borderRadius: 10,
               border: "1px solid rgba(255,78,66,0.3)",
               background: "rgba(255,78,66,0.8)",
@@ -1299,7 +1301,7 @@ const onsetPulseRef = useRef({
                 disabled={running}
                 style={{
                   width: "100%",
-                  padding: "8px 10px",
+                  padding: "5px 8px",
                   borderRadius: 10,
                   border: "1px solid rgba(255,255,255,0.14)",
                   background: "rgba(255,255,255,0.06)",

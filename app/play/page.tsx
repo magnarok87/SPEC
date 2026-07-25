@@ -121,6 +121,28 @@ const RANDOM_KEY = "__RANDOM__";
 const LOOP_KEY = "__LOOP__";
 const REST_KEY = "__REST__";
 
+/** Epsilon for skipping redundant setState in onFeatures (reduces React churn) */
+const UI_UPDATE_EPSILON = 1e-6;
+function featuresDiffAboveEpsilon(prev: AudioFeatures | null, next: AudioFeatures): boolean {
+  if (!prev) return true;
+  for (const k of FEATURE_KEYS) {
+    const a = (prev[k] as number) ?? 0;
+    const b = (next[k] as number) ?? 0;
+    if (Math.abs(a - b) > UI_UPDATE_EPSILON) return true;
+  }
+  return false;
+}
+function computedParamsDiffAboveEpsilon(prev: Record<string, number> | null, next: Record<string, number>): boolean {
+  if (!prev) return true;
+  const keys = new Set([...Object.keys(prev), ...Object.keys(next)]);
+  for (const id of keys) {
+    const a = prev[id] ?? 0;
+    const b = next[id] ?? 0;
+    if (Math.abs(a - b) > UI_UPDATE_EPSILON) return true;
+  }
+  return false;
+}
+
 const FEATURE_LABELS: Partial<Record<FeatureKey, string>> = {
   rms: "RMS",
   low: "LOW",
@@ -162,7 +184,8 @@ function drawKickHistogram(
   w: number,
   h: number,
   wrapperElement: HTMLElement | null = null,
-  cachedTheme: WaveformThemeCache | null = null
+  cachedTheme: WaveformThemeCache | null = null,
+  ringWriteIndex?: number // when provided, read values in ring order: oldest = (ringWriteIndex + i) % n
 ) {
   ctx.clearRect(0, 0, w, h);
 
@@ -201,9 +224,12 @@ function drawKickHistogram(
   const innerH = h - pad * 2;
   const barW = innerW / n;
 
+  const getAt = (i: number) =>
+    ringWriteIndex !== undefined ? values[(ringWriteIndex + i) % n] : values[i];
+
   ctx.fillStyle = barColor;
   for (let i = 0; i < n; i++) {
-    const v = clamp01(values[i]);
+    const v = clamp01(getAt(i));
     const bh = v * innerH;
     const x = pad + i * barW;
     const y = pad + (innerH - bh);
@@ -285,6 +311,8 @@ export default function PlayPage() {
   const [presetClickToken, setPresetClickToken] = useState(0);
   /** Mobile only: which bottom tab is visible (INPUT / AVATAR / LIGHTNING). Desktop layout unchanged. */
   const [activeMobileTab, setActiveMobileTab] = useState<"input" | "avatar" | "lighting">("input");
+  /** Right panel sub-tab: signal parameters vs body morphs */
+  const [activeParamsTab, setActiveParamsTab] = useState<"signal" | "morph">("signal");
 
   // Wireframe toggle: render avatar as wireframe only (materials stored in mesh.userData.originalMaterial)
   // Initialize with default; load from localStorage after mount (prevents hydration mismatch)
@@ -348,9 +376,13 @@ export default function PlayPage() {
     if (avatarLoadFakeProgressRef.current) {
       clearInterval(avatarLoadFakeProgressRef.current);
     }
+    // Model is 100MB+ and can take minutes on a slow connection. Real byte progress
+    // (via content-length) arrives within the first chunk, so this only needs to cover
+    // the brief gap before that — it must never outrun the real download, or the bar
+    // jumps backwards once real progress takes over.
     avatarLoadFakeProgressRef.current = setInterval(() => {
-      setAvatarLoadProgress((p) => Math.min(0.89, p + 0.06));
-    }, 60);
+      setAvatarLoadProgress((p) => Math.min(0.03, p + 0.005));
+    }, 300);
   }, []);
 
   const onAvatarLoadProgress = useCallback((progress: number) => {
@@ -466,7 +498,7 @@ export default function PlayPage() {
   }, [parameterSettings]);
 
   // Mobile only: measure INPUT tab content (offscreen ghost) once at mount + on resize; lock --bottomH for all tabs
-  const TABBAR_H_PX = 72;
+  const TABBAR_H_PX = 48;
   const PADDING_PX = 16;
   const MIN_BOTTOM_RATIO = 0.28;
   const MAX_BOTTOM_RATIO = 0.55;
@@ -919,11 +951,14 @@ export default function PlayPage() {
     return out;
   }, [isWorldData, avatarFeatures]);
 
-  // histogram history - track both RAW and MAPPED values
+  // histogram history - ring buffer (fixed size + writeIndex, no push/shift O(n))
   const HISTORY = 40;
   const PARAM_UPDATE_MS = 45; // same rate for audio and world data parameter/waveform
-  const rawHistoryRef = useRef<Record<FeatureKey, number[]>>({} as any);
-  const mappedHistoryRef = useRef<Record<FeatureKey, number[]>>({} as any);
+  const rawHistoryRef = useRef<{ buf: Record<FeatureKey, number[]>; writeIndex: number } | null>(null);
+  const mappedHistoryRef = useRef<{ buf: Record<FeatureKey, number[]>; writeIndex: number } | null>(null);
+  const prevUiFeaturesRef = useRef<AudioFeatures | null>(null);
+  const prevAvatarFeaturesRef = useRef<AudioFeatures | null>(null);
+  const prevComputedParametersRef = useRef<Record<string, number> | null>(null);
   useEffect(() => {
     const rawH = {} as Record<FeatureKey, number[]>;
     const mappedH = {} as Record<FeatureKey, number[]>;
@@ -931,8 +966,8 @@ export default function PlayPage() {
       rawH[k] = new Array(HISTORY).fill(0);
       mappedH[k] = new Array(HISTORY).fill(0);
     }
-    rawHistoryRef.current = rawH;
-    mappedHistoryRef.current = mappedH;
+    rawHistoryRef.current = { buf: rawH, writeIndex: 0 };
+    mappedHistoryRef.current = { buf: mappedH, writeIndex: 0 };
   }, []);
 
   // World Data: push world values into waveform history + drive morphs (avatarFeatures) after START
@@ -942,27 +977,35 @@ export default function PlayPage() {
     const WORLD_UPDATE_MS = 60; // 60ms = 50% tregere visuell waveform (var 30ms)
     const tick = () => {
       if (!isPlayingRef.current) return; // only after START
+      const r = rawHistoryRef.current;
+      const m = mappedHistoryRef.current;
+      if (!r || !m) return;
+      const rawBuf = r.buf;
+      const mappedBuf = m.buf;
+      let wi = r.writeIndex;
       const snapshots = DataDrivers.getAllSnapshots();
       const influences = computeInfluences(snapshots).influences;
       worldInfluencesRef.current = influences;
-      const rawH = rawHistoryRef.current;
-      const mappedH = mappedHistoryRef.current;
       const settingsMap = paramSettingsRef.current;
       const out: AudioFeatures = { ...ZERO_FEATURES };
       for (const [fk, src] of Object.entries(WORLD_FEATURE_TO_SOURCE)) {
         const rawV = clamp01(influences[src] ?? 0);
-        rawH[fk as FeatureKey]?.push(rawV);
-        if (rawH[fk as FeatureKey]!.length > HISTORY) rawH[fk as FeatureKey]!.shift();
+        rawBuf[fk as FeatureKey]![wi] = rawV;
         const paramId = WORLD_FEATURE_TO_PARAM[fk];
         const settings = settingsMap[paramId] || { sensitivity: 0.5, invert: false };
         const sensitivityGain = 1.0; // World Data: ikkje forsterk – vis ekte kildedata (fix 0.875-lås)
         let mappedV = clamp01(rawV * sensitivityGain);
         if (settings.invert) mappedV = 1 - mappedV;
-        mappedH[fk as FeatureKey]?.push(mappedV);
-        if (mappedH[fk as FeatureKey]!.length > HISTORY) mappedH[fk as FeatureKey]!.shift();
+        mappedBuf[fk as FeatureKey]![wi] = mappedV;
         (out as Record<string, number>)[fk] = mappedV;
       }
-      setAvatarFeatures(out);
+      wi = (wi + 1) % HISTORY;
+      r.writeIndex = wi;
+      m.writeIndex = wi;
+      if (featuresDiffAboveEpsilon(prevAvatarFeaturesRef.current, out)) {
+        prevAvatarFeaturesRef.current = out;
+        setAvatarFeatures(out);
+      }
       // Drive trigger/loop/random from world data (same path as audio)
       onFeaturesRef.current(out, 1.0);
     };
@@ -987,11 +1030,15 @@ export default function PlayPage() {
   const fadeFromFeaturesRef = useRef<AudioFeatures>(ZERO_FEATURES);
 
   const hardZeroHistories = () => {
-    const rawH = rawHistoryRef.current;
-    const mappedH = mappedHistoryRef.current;
-    for (const k of FEATURE_KEYS) {
-      rawH[k]?.fill(0);
-      mappedH[k]?.fill(0);
+    const r = rawHistoryRef.current;
+    const m = mappedHistoryRef.current;
+    if (r) {
+      for (const k of FEATURE_KEYS) r.buf[k]?.fill(0);
+      r.writeIndex = 0;
+    }
+    if (m) {
+      for (const k of FEATURE_KEYS) m.buf[k]?.fill(0);
+      m.writeIndex = 0;
     }
   };
 
@@ -1158,29 +1205,26 @@ export default function PlayPage() {
     
     // When stopped, continue histogram sampling with zero input (decay handled by RAF loop)
     // This ensures AudioCard waveforms continue updating and can fade smoothly
-    if (!isPlayingRef.current) {
-      // Continue histogram sampling loop, but push zeros instead of audio values
-      // When isWorldData, skip world features (their history comes from world useEffect)
-      if (now - lastHistTsRef.current >= 1000 / HIST_FPS) {
-        lastHistTsRef.current = now;
-        
-        const rawH = rawHistoryRef.current;
-        const mappedH = mappedHistoryRef.current;
-        const skipWorld = isWorldDataRef.current;
-        for (const k of FEATURE_KEYS) {
-          if (skipWorld && WORLD_FEATURE_TO_SOURCE[k]) continue;
-          const rawArr = rawH[k];
-          const mappedArr = mappedH[k];
-          if (rawArr) {
-            rawArr.push(0);
-            if (rawArr.length > HISTORY) rawArr.shift();
-          }
-          if (mappedArr) {
-            mappedArr.push(0);
-            if (mappedArr.length > HISTORY) mappedArr.shift();
+      if (!isPlayingRef.current) {
+        // Continue histogram sampling loop, but push zeros instead of audio values
+        // When isWorldData, skip world features (their history comes from world useEffect)
+        if (now - lastHistTsRef.current >= 1000 / HIST_FPS) {
+          lastHistTsRef.current = now;
+          const r = rawHistoryRef.current;
+          const m = mappedHistoryRef.current;
+          if (r && m) {
+            const skipWorld = isWorldDataRef.current;
+            let wi = r.writeIndex;
+            for (const k of FEATURE_KEYS) {
+              if (skipWorld && WORLD_FEATURE_TO_SOURCE[k]) continue;
+              r.buf[k]![wi] = 0;
+              m.buf[k]![wi] = 0;
+            }
+            wi = (wi + 1) % HISTORY;
+            r.writeIndex = wi;
+            m.writeIndex = wi;
           }
         }
-      }
       return; // Skip other processing when stopped
     }
 
@@ -1312,24 +1356,35 @@ export default function PlayPage() {
       const rawH = rawHistoryRef.current;
       const mappedH = mappedHistoryRef.current;
       const skipWorld = isWorldDataRef.current;
-      for (const k of FEATURE_KEYS) {
-        if (skipWorld && WORLD_FEATURE_TO_SOURCE[k]) continue; // World Data: waveform from world useEffect
-        const rawValue = clamp01((rawMapped[k] as number) ?? 0);
-        const rawArr = rawH[k];
-        rawArr.push(rawValue);
-        if (rawArr.length > HISTORY) rawArr.shift();
-        const mappedValue = clamp01((mapped[k] as number) ?? 0);
-        const mappedArr = mappedH[k];
-        mappedArr.push(mappedValue);
-        if (mappedArr.length > HISTORY) mappedArr.shift();
+      if (rawH && mappedH) {
+        let wi = rawH.writeIndex;
+        for (const k of FEATURE_KEYS) {
+          if (skipWorld && WORLD_FEATURE_TO_SOURCE[k]) continue; // World Data: waveform from world useEffect
+          const rawValue = clamp01((rawMapped[k] as number) ?? 0);
+          rawH.buf[k]![wi] = rawValue;
+          const mappedValue = clamp01((mapped[k] as number) ?? 0);
+          mappedH.buf[k]![wi] = mappedValue;
+        }
+        wi = (wi + 1) % HISTORY;
+        rawH.writeIndex = wi;
+        mappedH.writeIndex = wi;
       }
     }
 
     // UI + avatar driving (in World Data mode avatarFeatures is driven by world tick, not audio)
     if (now - lastUiTsRef.current >= 1000 / UI_FPS) {
       lastUiTsRef.current = now;
-      if (!isLightingOnlyCall) setUiFeatures(f);
-      if (!isWorldDataRef.current) setAvatarFeatures(applyInvertAndGain(f));
+      if (!isLightingOnlyCall && featuresDiffAboveEpsilon(prevUiFeaturesRef.current, f)) {
+        prevUiFeaturesRef.current = f;
+        setUiFeatures(f);
+      }
+      if (!isWorldDataRef.current) {
+        const avatarF = applyInvertAndGain(f);
+        if (featuresDiffAboveEpsilon(prevAvatarFeaturesRef.current, avatarF)) {
+          prevAvatarFeaturesRef.current = avatarF;
+          setAvatarFeatures(avatarF);
+        }
+      }
       
       // Compute INTENSITY and MOOD FIRST (needed for HIG gate)
       let intensity = 0;
@@ -1392,7 +1447,10 @@ export default function PlayPage() {
       } as Record<ParameterId | "INTENSITY" | "MOOD", number>;
       
       if (!(isWorldDataRef.current && !raw)) {
-        setComputedParameters(computedParamsWithLighting as Record<ParameterId, number>);
+        if (computedParamsDiffAboveEpsilon(prevComputedParametersRef.current, computedParamsWithLighting as Record<string, number>)) {
+          prevComputedParametersRef.current = computedParamsWithLighting as Record<string, number>;
+          setComputedParameters(computedParamsWithLighting as Record<ParameterId, number>);
+        }
       }
     }
   }, [HISTORY, HIST_FPS, UI_FPS, applyInvertAndGain, isTurningPointTrigger, MIN_GAP_MS, mapParametersToFeatures]);
@@ -1418,23 +1476,25 @@ export default function PlayPage() {
         // Apply exponential decay to both RAW and MAPPED histories (same as parameter waveforms)
         // When isWorldData, skip decay for world features so waveform shows live world data
         const kExp = Math.pow(0.001, dt / 1.0);
-        const rawH = rawHistoryRef.current;
-        const mappedH = mappedHistoryRef.current;
+        const r = rawHistoryRef.current;
+        const m = mappedHistoryRef.current;
         const skipWorld = isWorldDataRef.current;
-        for (const fk of FEATURE_KEYS) {
-          if (skipWorld && WORLD_FEATURE_TO_SOURCE[fk]) continue;
-          const rawArr = rawH[fk];
-          const mappedArr = mappedH[fk];
-          if (rawArr) {
-            for (let i = 0; i < rawArr.length; i++) {
-              rawArr[i] *= kExp;
-              if (rawArr[i] < 0.001) rawArr[i] = 0;
+        if (r && m) {
+          for (const fk of FEATURE_KEYS) {
+            if (skipWorld && WORLD_FEATURE_TO_SOURCE[fk]) continue;
+            const rawArr = r.buf[fk];
+            const mappedArr = m.buf[fk];
+            if (rawArr) {
+              for (let i = 0; i < rawArr.length; i++) {
+                rawArr[i] *= kExp;
+                if (rawArr[i] < 0.001) rawArr[i] = 0;
+              }
             }
-          }
-          if (mappedArr) {
-            for (let i = 0; i < mappedArr.length; i++) {
-              mappedArr[i] *= kExp;
-              if (mappedArr[i] < 0.001) mappedArr[i] = 0;
+            if (mappedArr) {
+              for (let i = 0; i < mappedArr.length; i++) {
+                mappedArr[i] *= kExp;
+                if (mappedArr[i] < 0.001) mappedArr[i] = 0;
+              }
             }
           }
         }
@@ -1445,16 +1505,18 @@ export default function PlayPage() {
 
         // waveform exp decay - apply to both RAW and MAPPED histories
         const kExp = Math.pow(0.001, dt / 1.0);
-        const rawH = rawHistoryRef.current;
-        const mappedH = mappedHistoryRef.current;
-        for (const fk of FEATURE_KEYS) {
-          const rawArr = rawH[fk];
-          const mappedArr = mappedH[fk];
-          if (rawArr) {
-            for (let i = 0; i < rawArr.length; i++) rawArr[i] *= kExp;
-          }
-          if (mappedArr) {
-            for (let i = 0; i < mappedArr.length; i++) mappedArr[i] *= kExp;
+        const r = rawHistoryRef.current;
+        const m = mappedHistoryRef.current;
+        if (r && m) {
+          for (const fk of FEATURE_KEYS) {
+            const rawArr = r.buf[fk];
+            const mappedArr = m.buf[fk];
+            if (rawArr) {
+              for (let i = 0; i < rawArr.length; i++) rawArr[i] *= kExp;
+            }
+            if (mappedArr) {
+              for (let i = 0; i < mappedArr.length; i++) mappedArr[i] *= kExp;
+            }
           }
         }
 
@@ -1465,6 +1527,7 @@ export default function PlayPage() {
 
         if (t >= 1.0) {
           hardZeroHistories();
+          prevAvatarFeaturesRef.current = ZERO_FEATURES;
           setAvatarFeatures(ZERO_FEATURES);
           decayActiveRef.current = false;
         }
@@ -1487,28 +1550,30 @@ export default function PlayPage() {
             };
           }
         }
-        const rawH = rawHistoryRef.current;
-        const mappedH = mappedHistoryRef.current;
+        const r = rawHistoryRef.current;
+        const m = mappedHistoryRef.current;
         // World Data: ensure waveform shows live values – sync latest influences into history
-        if (isWorldDataRef.current && isPlayingRef.current) {
+        if (isWorldDataRef.current && isPlayingRef.current && r && m) {
           const inf = worldInfluencesRef.current;
           const settingsMap = paramSettingsRef.current;
+          const lastIdx = (r.writeIndex - 1 + HISTORY) % HISTORY;
           for (const [fk, src] of Object.entries(WORLD_FEATURE_TO_SOURCE)) {
             const rawV = clamp01(inf[src] ?? 0);
-            const rawArr = rawH[fk as FeatureKey];
-            const mappedArr = mappedH[fk as FeatureKey];
-            if (rawArr && rawArr.length > 0) rawArr[rawArr.length - 1] = rawV;
-            if (mappedArr && mappedArr.length > 0) {
+            const rawArr = r.buf[fk as FeatureKey];
+            const mappedArr = m.buf[fk as FeatureKey];
+            if (rawArr) rawArr[lastIdx] = rawV;
+            if (mappedArr) {
               const paramId = WORLD_FEATURE_TO_PARAM[fk];
               const settings = settingsMap[paramId] || { sensitivity: 0.5, invert: false };
               const gain = 1.0; // World Data: vis ekte kildedata
               let mv = clamp01(rawV * gain);
               if (settings.invert) mv = 1 - mv;
-              mappedArr[mappedArr.length - 1] = mv;
+              mappedArr[lastIdx] = mv;
             }
           }
         }
-        const activeHistory = viewMode === "raw" ? rawH : mappedH;
+        const activeBuf = viewMode === "raw" ? r?.buf : m?.buf;
+        const writeIdx = viewMode === "raw" ? (r?.writeIndex ?? 0) : (m?.writeIndex ?? 0);
         const map = canvasMapRef.current;
         const theme = waveformThemeCacheRef.current;
         for (const k of FEATURE_KEYS) {
@@ -1517,7 +1582,8 @@ export default function PlayPage() {
           const ctx = canvas.getContext("2d");
           if (!ctx) continue;
           const wrapper = canvas.closest(".ui-waveform-param") as HTMLElement | null;
-          drawKickHistogram(ctx, activeHistory[k] || [], canvas.width, canvas.height, wrapper, theme);
+          const values = activeBuf?.[k];
+          drawKickHistogram(ctx, values?.length ? values : [], canvas.width, canvas.height, wrapper, theme, writeIdx);
         }
       }
 
@@ -2468,6 +2534,7 @@ export default function PlayPage() {
                 setAudioRunning(p);
                 if (!p) {
                   startSmoothDecay();
+                  prevUiFeaturesRef.current = ZERO_FEATURES;
                   setUiFeatures(ZERO_FEATURES);
                 }
               }}
@@ -2493,7 +2560,7 @@ export default function PlayPage() {
                 worldDataParameterValues={worldDataParameterValues}
               />
           </div>
-          <div className="mobileAvatarTab" style={{ display: activeMobileTab === "avatar" ? "block" : "none", padding: 12 }}>
+          <div className="mobileAvatarTab" style={{ display: activeMobileTab === "avatar" ? "block" : "none", padding: 0 }}>
             <div className="mobileAvatarTabInner" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
               {/* Avatar section */}
               <div style={{ padding: 12, borderRadius: 12, border: "1px solid var(--ui-border)", background: "var(--ui-panel-bg)", backdropFilter: "blur(10px)", WebkitBackdropFilter: "blur(10px)", boxShadow: "var(--ui-shadow)", display: "flex", flexDirection: "column", gap: 8 }}>
@@ -2547,7 +2614,7 @@ export default function PlayPage() {
               </div>
             </div>
           </div>
-          <div style={{ display: activeMobileTab === "lighting" ? "block" : "none", padding: 12 }}>
+          <div style={{ display: activeMobileTab === "lighting" ? "block" : "none", padding: 0 }}>
             <div style={{ padding: 12, borderRadius: 12, border: "1px solid var(--ui-border)", background: "var(--ui-panel-bg)", backdropFilter: "blur(10px)", WebkitBackdropFilter: "blur(10px)", boxShadow: "var(--ui-shadow)", display: "flex", flexDirection: "column", gap: 8 }}>
               <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
                 <div style={{ fontWeight: 700, fontSize: 12, opacity: 0.9 }}>Lighting</div>
@@ -2637,11 +2704,24 @@ export default function PlayPage() {
                 minHeight: 0,
               }}
             >
-              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 12, flexShrink: 0 }}>
-                <div style={{ fontWeight: 200, fontSize: 14, opacity: 0.9, color: "rgba(224, 224, 224, 1)" }}>Parameters</div>
+              {/* Sub-tab bar: SIGNAL / MORPH */}
+              <div className="params-sub-tab-bar" style={{ display: "flex", gap: 5, marginBottom: 12, flexShrink: 0 }}>
+                {(["signal", "morph"] as const).map((tab) => (
+                  <button
+                    key={tab}
+                    type="button"
+                    className={`cam-preset-button${activeParamsTab === tab ? " cam-preset-button-active" : ""}`}
+                    onClick={() => setActiveParamsTab(tab)}
+                    style={{ flex: "1 1 0", width: 0, minWidth: 0, height: 28, boxSizing: "border-box", padding: "0 8px", borderRadius: 4, outline: "none", cursor: "pointer", transition: "background-color 0.15s, color 0.15s" }}
+                  >
+                    <span className="cam-preset-button-label">
+                      {tab === "signal" ? "SIGNAL" : "MORPH"}
+                    </span>
+                  </button>
+                ))}
               </div>
-              
-              <div className="param-feature-grid" style={{ display: "grid", gap: 10, flex: 1, minHeight: 0, minWidth: 0, overflowY: "auto" }}>
+
+              <div className="param-feature-grid" style={{ display: activeParamsTab === "signal" ? "grid" : "none", gap: 10, flex: 1, minHeight: 0, minWidth: 0, overflowY: "auto" }}>
                 {(isWorldData ? PARAMETER_IDS.slice(0, 7) : PARAMETER_IDS).map((paramId) => {
                   const label = isWorldData && WORLD_LABELS[paramId] ? WORLD_LABELS[paramId] : PARAMETER_LABELS[paramId];
                   const featureKey = PARAMETER_TO_FEATURE_KEY[paramId];
@@ -2994,7 +3074,7 @@ export default function PlayPage() {
               </div>
 
                 {/* User Controls – kun morphs fra profil uiMorphs (ikke i audiometer-dropdown) */}
-                <div style={{ paddingTop: 12, borderTop: "1px solid rgba(255,255,255,0.08)", display: "flex", flexDirection: "column", gap: 12 }}>
+                <div style={{ paddingTop: 12, borderTop: "1px solid rgba(255,255,255,0.08)", display: activeParamsTab === "morph" ? "flex" : "none", flexDirection: "column", gap: 12 }}>
                   <div className="user-controls-compact" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
                     {(profile?.uiMorphs ?? []).map((u) => (
                       <div key={u.key} style={{ display: "flex", alignItems: "center", gap: 8 }}>

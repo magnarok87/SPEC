@@ -1480,7 +1480,7 @@ body.ui-style-retro .uiOverlay::after {
   --paramsW: 200px;
   /* Locked height for bottom strip: fits INPUT tab; Avatar etc. scroll inside */
   --bottomH: 320px;
-  --tabbarH: 72px;
+  --tabbarH: 48px;
   --panelH: 32vh;
 }
 
@@ -1495,10 +1495,9 @@ body.ui-style-retro .uiOverlay::after {
     grid-template-columns: 1fr 50vw;
     grid-template-rows: minmax(0, 1fr) auto;
     grid-template-areas: "canvas params" "bottom bottom";
-    width: 100vw;
-    height: 100dvh;
+    position: fixed;
+    inset: 0;
     overflow: hidden;
-    position: relative;
   }
 
   /* Critical: allow grid children to shrink (no viewport overflow) */
@@ -1548,7 +1547,7 @@ body.ui-style-retro .uiOverlay::after {
     flex-direction: column;
     pointer-events: auto;
     z-index: 10;
-    --tabbarH: 72px;
+    --tabbarH: 48px;
   }
 
   .appRootLayoutCompact .uiOverlay > .uiRight {
@@ -1605,8 +1604,8 @@ body.ui-style-retro .uiOverlay::after {
   }
 
   .appRootLayoutCompact .mobileBottomWrap > .mobilePanelArea {
-    flex: 0 0 312px;
-    height: 312px;
+    flex: 0 0 300px;
+    height: 300px;
     min-height: 0;
     overflow: auto;
     -webkit-overflow-scrolling: touch;
@@ -1746,6 +1745,13 @@ body.ui-style-retro .uiOverlay::after {
     display: flex !important;
     gap: 4px;
     width: 100%;
+  }
+}
+
+/* Mobile only: align SIGNAL/MORPH tabs with CAM buttons (top: 5px in canvas) */
+@media (max-width: 768px) {
+  .appRootLayoutCompact .params-sub-tab-bar {
+    margin-top: -7px;
   }
 }
 

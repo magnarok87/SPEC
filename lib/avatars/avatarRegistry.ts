@@ -21,7 +21,8 @@ export async function loadAvatarRegistry(): Promise<AvatarEntry[]> {
   if (typeof window === "undefined") return [];
 
   try {
-    const res = await fetch("/api/models", { cache: "no-store" });
+    const isMobile = window.innerWidth <= 768;
+    const res = await fetch(`/api/models?mobile=${isMobile ? "1" : "0"}`, { cache: "no-store" });
     if (!res.ok) {
       if (process.env.NEXT_PUBLIC_DEBUG_MODELS === "1") {
         console.warn("[models] API failed:", res.status, res.statusText);
@@ -70,5 +71,9 @@ export function getDefaultAvatar(): AvatarEntry {
   const list = getAvatarList();
   if (list.length > 0) return list[0];
   // Fallback når API ikke har returnert modeller – bruk en modell som finnes (ikke default.glb)
-  return { id: "female", label: "Female", modelUrl: "/models/Female.glb" };
+  const isMobile = typeof window !== "undefined" && window.innerWidth <= 768;
+  const fallbackUrl = isMobile
+    ? "https://n2ua1smvdnzlzemf.public.blob.vercel-storage.com/models/Female-mobile-v2.glb"
+    : "https://n2ua1smvdnzlzemf.public.blob.vercel-storage.com/models/Female-Gn0elB8y2vMHtx8R8mC1Z5uVfhAIJN.glb";
+  return { id: "female", label: "Female", modelUrl: fallbackUrl };
 }

@@ -1379,6 +1379,14 @@ const featRef = useRef<AudioFeatures>({
     const lastWriteAt = new Map<string, number>(); // Map<morphKey, timestamp>
     const lastTouchAt = new Map<string, number>(); // Map<morphKey, timestamp>
 
+    // Reused per-frame containers (clear + refill each frame to avoid GC in animate loop)
+    const desiredMap = new Map<string, number>();
+    const touchedSet = new Set<string>();
+    const desiredTriggerMap = new Map<string, boolean>();
+    const userKeysSet = new Set<string>();
+    const selectedResolvedSet = new Set<string>();
+    const allMorphKeysSet = new Set<string>();
+
     let mixer: THREE.AnimationMixer | null = null;
     let activeAction: THREE.AnimationAction | null = null;
     let gltfRoot: THREE.Object3D | null = null;
@@ -1603,10 +1611,86 @@ const featRef = useRef<AudioFeatures>({
 
       const thisLoadId = ++loadIdRef.current;
       onAvatarLoadStartRef.current?.();
-      loader.load(
-        urlToLoad,
-        (gltf: GLTF) => {
-          console.log("[RendererCanvas] ✅ glb loaded:", urlToLoad);
+
+      let retryCount = 0;
+      const MAX_RETRIES = 8; // large model (100MB+) over slow connections needs many chances, not a quick giveup
+      const RETRY_DELAY_MS = 2000;
+      let fetchAbortController: AbortController | null = null;
+
+      const doHandleError = (err: unknown) => {
+        if (loadIdRef.current !== thisLoadId) return;
+        if (retryCount < MAX_RETRIES) {
+          retryCount++;
+          console.warn(`[RendererCanvas] ⚠️ Load failed, retry ${retryCount}/${MAX_RETRIES} in ${RETRY_DELAY_MS}ms`);
+          setDbg((d) => ({ ...d, last: `retry ${retryCount}/${MAX_RETRIES}...` }));
+          setTimeout(() => loadWithRetry(urlToLoad), RETRY_DELAY_MS);
+          return;
+        }
+        console.error("[RendererCanvas] ❌ Failed to load model after retries:", err);
+        setDbg((d) => ({
+          ...d,
+          phase: "ERROR",
+          err: String((err as any)?.message ?? err),
+          last: "GLTF load ERROR",
+        }));
+        onAvatarLoadErrorRef.current?.(selectedAvatarId || "unknown", err);
+        onAvatarLoadCompleteRef.current?.();
+      };
+
+      const loadWithRetry = async (url: string | undefined): Promise<void> => {
+        if (!url) { doHandleError(new Error("No URL")); return; }
+        if (loadIdRef.current !== thisLoadId) return;
+
+        // Abort any in-flight fetch before starting a new one (prevents parallel 102MB downloads)
+        if (fetchAbortController) fetchAbortController.abort();
+        const controller = new AbortController();
+        fetchAbortController = controller;
+
+        // Per-chunk timeout: if no data arrives for 60s, abort (handles iOS silent XHR stall).
+        // Kept generous because the model is 100MB+ and slow/uneven connections can have gaps
+        // between chunks even while the download is still progressing.
+        let chunkTimeoutId: ReturnType<typeof setTimeout> | null = null;
+        const resetChunkTimeout = () => {
+          if (chunkTimeoutId !== null) clearTimeout(chunkTimeoutId);
+          chunkTimeoutId = setTimeout(() => controller.abort(new Error("chunk timeout")), 60000);
+        };
+        const clearChunkTimeout = () => {
+          if (chunkTimeoutId !== null) { clearTimeout(chunkTimeoutId); chunkTimeoutId = null; }
+        };
+
+        try {
+          const resp = await fetch(url, { signal: controller.signal });
+          if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+
+          const contentLength = resp.headers.get("content-length");
+          const total = contentLength ? parseInt(contentLength, 10) : 0;
+          const reader = resp.body!.getReader();
+          const chunks: Uint8Array[] = [];
+          let loaded = 0;
+          resetChunkTimeout();
+
+          // eslint-disable-next-line no-constant-condition
+          while (true) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            if (loadIdRef.current !== thisLoadId) { reader.cancel(); clearChunkTimeout(); return; }
+            resetChunkTimeout();
+            chunks.push(value);
+            loaded += value.byteLength;
+            if (total > 0) onAvatarLoadProgressRef.current?.(loaded / total);
+          }
+          clearChunkTimeout();
+          if (loadIdRef.current !== thisLoadId) return;
+
+          // Concatenate chunks into single ArrayBuffer
+          const buffer = new Uint8Array(loaded);
+          let bufOffset = 0;
+          for (const chunk of chunks) { buffer.set(chunk, bufOffset); bufOffset += chunk.byteLength; }
+
+          // Parse GLB — data already in memory, no progress callback needed
+          loader.parse(buffer.buffer, "",
+          (gltf: GLTF) => {
+            console.log("[RendererCanvas] ✅ glb loaded:", urlToLoad);
           setDbg((d) => ({ ...d, phase: "LOADED", err: "", last: "gltf loaded ✅" }));
 
           // Stale-load guard: only apply this result if this load is still the current one
@@ -2241,27 +2325,16 @@ const featRef = useRef<AudioFeatures>({
             });
           }
           onAvatarLoadCompleteRef.current?.();
-      },
-      (xhr: ProgressEvent) => {
-        if (xhr.lengthComputable && xhr.total > 0) {
-          onAvatarLoadProgressRef.current?.(xhr.loaded / xhr.total);
+          },
+          (err: unknown) => { doHandleError(err); }
+          );
+        } catch (fetchErr: unknown) {
+          clearChunkTimeout();
+          if (loadIdRef.current !== thisLoadId) return;
+          doHandleError(fetchErr);
         }
-      },
-      (err) => {
-        console.error("[RendererCanvas] ❌ Failed to load model:", err);
-        setDbg((d) => ({
-          ...d,
-          phase: "ERROR",
-          err: String((err as any)?.message ?? err),
-          last: "GLTF load ERROR",
-        }));
-        
-        // Notify parent about load error so it can revert to previous selection
-        const resolvedAvatarId = selectedAvatarId || "unknown";
-        onAvatarLoadErrorRef.current?.(resolvedAvatarId, err);
-        onAvatarLoadCompleteRef.current?.(); // Signal done so loading bar hides
-      }
-    );
+      };
+      loadWithRetry(urlToLoad);
     } // Close if (shouldLoadModel)
 
     const clock = new THREE.Clock();
@@ -2287,18 +2360,14 @@ const featRef = useRef<AudioFeatures>({
     // actually rendered. This is the single source of truth: if a morph is not
     // selected, it must be 0. No kills, no locks, no forceZero - just this rule.
     // ============================================================================
-    const applyUnselectedMorphReset = (selectedResolvedSet: Set<string>) => {
-      // Get user keys (user sliders are always allowed)
-      const userMorphs = userMorphsRef.current ?? {};
-      const userKeys = new Set(Object.keys(userMorphs));
-      
+    const applyUnselectedMorphReset = (selectedSet: Set<string>, userKeys: Set<string>) => {
       // For every morph slot, if it's not selected, set it to 0
       for (const slotKey of morphSlots.keys()) {
         // Skip user sliders (they are always allowed)
         if (userKeys.has(slotKey)) continue;
         
         // If not selected, set to 0 deterministically
-        if (!selectedResolvedSet.has(slotKey)) {
+        if (!selectedSet.has(slotKey)) {
           // Remove state that could hold values
           artMem.delete(slotKey);
           morphSmooth.delete(slotKey);
@@ -2579,6 +2648,8 @@ const featRef = useRef<AudioFeatures>({
           // - All morph parameters are controllable regardless of animation state
 
       // -------- AUDIO -> MORPHS (RAW) --------
+      // Skip routing/apply when model has no morph slots (avoids per-frame work when irrelevant)
+      if (morphSlots.size > 0) {
       const f = featRef.current;
 
       const map = featureToMorphRef.current ?? {};
@@ -2588,7 +2659,8 @@ const featRef = useRef<AudioFeatures>({
         hasAnyRoute ? map : disableDefaultRef.current ? {} : map;
 
       const userMorphs = userMorphsRef.current ?? {};
-      const userKeys = new Set(Object.keys(userMorphs));
+      userKeysSet.clear();
+      for (const k of Object.keys(userMorphs)) userKeysSet.add(k);
 
           // ============================================================================
           // EVENT-BASED DESELECT RESET (diff-based, morphSlots key-space)
@@ -2604,10 +2676,10 @@ const featRef = useRef<AudioFeatures>({
           // This is the single source of truth: only morphs in this set can receive
           // input from routing/ART. Unselected morphs are deterministically set to 0.
           // ============================================================================
-          const selectedResolvedSet = new Set<string>();
+          selectedResolvedSet.clear();
           const currentSelectedMorphKeys = selectedMorphKeysRef.current ?? [];
           for (const uiKey of currentSelectedMorphKeys) {
-            if (userKeys.has(uiKey)) continue; // Skip user sliders
+            if (userKeysSet.has(uiKey)) continue; // Skip user sliders
             
             // Resolve UI key to actual slot keys
             const resolved = resolveMorphKeys(uiKey);
@@ -2727,7 +2799,7 @@ const featRef = useRef<AudioFeatures>({
             // Process selection event: re-enable exact morph keys that were selected
             // CRITICAL: Resolve UI keys to actual slot keys (handles case-insensitive matching)
             for (const uiKey of selectedMorphKeysFromEvent) {
-              if (userKeys.has(uiKey)) continue; // User sliders are always exempt
+              if (userKeysSet.has(uiKey)) continue; // User sliders are always exempt
               
               // Resolve UI key to actual slot keys
               const resolved = resolveMorphKeys(uiKey);
@@ -2810,13 +2882,10 @@ const featRef = useRef<AudioFeatures>({
             
             const SMOOTH = 0.15; // Minimal visual smoothing (0.1-0.2 max), just to dampen frame noise
 
-      const desired = new Map<string, number>();
-            // Track which morphKeys actually got input from routing this frame
-            const touched = new Set<string>();
-            
-            // Map from morphKey to trigger (for ART mode) - uses external trigger signal from PlayPage
-            // This ensures ART uses the same trigger as LOOP/RANDOM
-            const desiredTrigger = new Map<string, boolean>();
+      const desired = desiredMap;
+            desired.clear();
+            touchedSet.clear();
+            desiredTriggerMap.clear();
 
       for (const fk of FEATURE_KEYS) {
         const targets = routing[fk];
@@ -2832,7 +2901,7 @@ const featRef = useRef<AudioFeatures>({
               if (mapped01 <= 0) continue;
 
         for (const uiKey of targets) {
-          if (userKeys.has(uiKey)) continue;
+          if (userKeysSet.has(uiKey)) continue;
 
           const profile = currentProfileRef.current;
           const isMacro = profile?.macroMorphs?.[uiKey]?.length;
@@ -2852,11 +2921,11 @@ const featRef = useRef<AudioFeatures>({
               continue;
             }
 
-            touched.add(key);
+            touchedSet.add(key);
             lastTouchAt.set(key, now);
             const prev = desired.get(key) ?? 0;
             desired.set(key, clamp01(prev + mapped01));
-            if (fkTrigger) desiredTrigger.set(key, true);
+            if (fkTrigger) desiredTriggerMap.set(key, true);
           }
         }
             }
@@ -2865,30 +2934,30 @@ const featRef = useRef<AudioFeatures>({
             // ART mode: holds peak value between triggers, alternates polarity
             // Process all morphKeys that were touched, plus ART-targets that weren't touched (for hold)
             // REVERTED: Don't filter allMorphKeys to only selected - process all touched + ART-targets
-            const allMorphKeys = new Set<string>();
-            for (const mk of touched) {
+            allMorphKeysSet.clear();
+            for (const mk of touchedSet) {
               // SELECTED GATE: Only process morphs that are selected (fail-open if gate disabled)
               if (selectedGateEnabled && !selectedResolvedSet.has(mk)) continue;
-              allMorphKeys.add(mk);
+              allMorphKeysSet.add(mk);
             }
             // Also include ART-targets that weren't touched (so they can hold their value)
             for (const [mk, artState] of artMem.entries()) {
               if (artState.isArtTarget) {
                 // SELECTED GATE: Only process morphs that are selected (fail-open if gate disabled)
                 if (selectedGateEnabled && !selectedResolvedSet.has(mk)) continue;
-                allMorphKeys.add(mk);
+                allMorphKeysSet.add(mk);
               }
             }
             
-            for (const mk of allMorphKeys) {
-              if (userKeys.has(mk)) continue;
+            for (const mk of allMorphKeysSet) {
+              if (userKeysSet.has(mk)) continue;
               const isMacroKey = currentProfileRef.current?.macroMorphs?.[mk]?.length;
               if (!morphSlots.has(mk) && !isMacroKey) continue; // Skip if not in mesh and not a macro
               
               // SELECTED GATE: Only process morphs that are selected (fail-open if gate disabled)
               if (selectedGateEnabled && !selectedResolvedSet.has(mk)) continue;
               
-              const isTouched = touched.has(mk);
+              const isTouched = touchedSet.has(mk);
               
               // Base value = the same value01 that drives the morph (after gain/clamp)
               // If not touched, base = 0 (but ART-targets will override this)
@@ -3004,7 +3073,7 @@ const featRef = useRef<AudioFeatures>({
                   
                   // Use external trigger signal from PlayPage (same as LOOP/RANDOM uses)
                   // This ensures ART uses the exact same trigger as LOOP/RANDOM
-                  const mkTrigger = desiredTrigger.get(mk) === true;
+                  const mkTrigger = desiredTriggerMap.get(mk) === true;
                   
                   if (mkTrigger) {
                     // Flip polarity on trigger
@@ -3078,7 +3147,7 @@ const featRef = useRef<AudioFeatures>({
             // ============================================================================
             for (const mk of morphSmooth.keys()) {
               // Skip user sliders (they are always exempt)
-              if (userKeys.has(mk)) continue;
+              if (userKeysSet.has(mk)) continue;
               
               // SELECTED GATE: Only decay morphs that are selected (fail-open if gate disabled)
               if (selectedGateEnabled && !selectedResolvedSet.has(mk)) continue;
@@ -3121,7 +3190,7 @@ const featRef = useRef<AudioFeatures>({
             // Apply UI sliders (userMorphs) - works in both REST and animations
             // CRITICAL: This must run AFTER audio→morph mapping so userMorphs can override audio
             // BUT: Deselected/killed morphs must NEVER be written by sliders - deselection wins
-      for (const [name, val] of Object.entries(userMorphs)) {
+      for (const [name, val] of Object.entries(userMorphsRef.current)) {
         const isMacro = currentProfileRef.current?.macroMorphs?.[name];
         if (!morphSlots.has(name) && !isMacro) continue;
 
@@ -3133,6 +3202,12 @@ const featRef = useRef<AudioFeatures>({
         
         // Update health check tracking
         lastWriteAt.set(name, now);
+      }
+      
+          // Apply unselected morph reset BEFORE leaving this block (deterministic: unselected = 0)
+          if (selectedGateEnabled) {
+            applyUnselectedMorphReset(selectedResolvedSet, userKeysSet);
+          }
       }
 
           
@@ -3150,9 +3225,9 @@ const featRef = useRef<AudioFeatures>({
               const buttSlots = morphSlots.get('butt');
               const fitnessSlots = morphSlots.get('fitness');
               
-              const titsSlider = userMorphs['tits'] ?? 0;
-              const buttSlider = userMorphs['butt'] ?? 0;
-              const fitnessSlider = userMorphs['fitness'] ?? 0;
+              const titsSlider = userMorphsRef.current['tits'] ?? 0;
+              const buttSlider = userMorphsRef.current['butt'] ?? 0;
+              const fitnessSlider = userMorphsRef.current['fitness'] ?? 0;
               
               const titsActual = titsSlots?.[0]?.mesh.morphTargetInfluences?.[titsSlots[0].index] ?? 0;
               const buttActual = buttSlots?.[0]?.mesh.morphTargetInfluences?.[buttSlots[0].index] ?? 0;
@@ -3164,18 +3239,23 @@ const featRef = useRef<AudioFeatures>({
               const fitnessMatch = Math.abs(fitnessSlider - fitnessActual) < 0.01;
               
               // Check audio features
-              const featRms = f?.rms ?? 0;
-              const featLow = f?.low ?? 0;
-              const featMid = f?.mid ?? 0;
-              const featHigh = f?.high ?? 0;
+              const feat = featRef.current;
+              const featRms = feat?.rms ?? 0;
+              const featLow = feat?.low ?? 0;
+              const featMid = feat?.mid ?? 0;
+              const featHigh = feat?.high ?? 0;
               const featRefValid = featRms > 0 || featLow > 0 || featMid > 0 || featHigh > 0;
+              
+              const mapForDebug = featureToMorphRef.current ?? {};
+              const hasAnyRouteDebug = FEATURE_KEYS.some((k) => (mapForDebug[k]?.length ?? 0) > 0);
+              const routingCountDebug = hasAnyRouteDebug ? Object.keys(mapForDebug).length : 0;
               
               console.log('[REST] Apply tick (every 60 frames):', {
                 tits: { slider: titsSlider, actual: titsActual, match: titsMatch ? '✓' : '✗' },
                 butt: { slider: buttSlider, actual: buttActual, match: buttMatch ? '✓' : '✗' },
                 fitness: { slider: fitnessSlider, actual: fitnessActual, match: fitnessMatch ? '✓' : '✗' },
-                audioActive: hasAnyRoute,
-                audioFeatures: hasAnyRoute ? Object.keys(routing).length : 0,
+                audioActive: hasAnyRouteDebug,
+                audioFeatures: routingCountDebug,
                 featRef: { rms: featRms, low: featLow, mid: featMid, high: featHigh },
                 featRefValid: featRefValid,
               });
@@ -3186,7 +3266,7 @@ const featRef = useRef<AudioFeatures>({
               }
               
               // Warn if featRef is stale (all zeros) when audio should be active
-              if (hasAnyRoute && !featRefValid) {
+              if (hasAnyRouteDebug && !featRefValid) {
                 console.warn('[REST] WARNING: featRef appears stale (all zeros) but audio routing is active! Audio features may not be updating.');
               }
             }
@@ -3353,13 +3433,7 @@ const featRef = useRef<AudioFeatures>({
             }
           }
           
-          // Apply unselected morph reset BEFORE render (deterministic: unselected = 0)
-          // FAIL-OPEN: Only run if Selected Gate is enabled (selectedResolvedSet is not empty)
-          if (selectedGateEnabled) {
-            applyUnselectedMorphReset(selectedResolvedSet);
-          }
-          
-          // ============================================================================
+          // Apply unselected morph reset runs inside morphSlots.size > 0 block above
           // HEALTH CHECK: Detect morphs that are selected but not reacting (DEV only)
           // ============================================================================
           // NOTE: This runs after apply, so desired/touched are from previous frame
@@ -3408,8 +3482,8 @@ const featRef = useRef<AudioFeatures>({
                   const artState = artMem.get(mk);
                   const smoothValue = morphSmooth.get(mk);
                   
-                  // Check if it was skipped by guards
-                  const wasSkippedByGate = selectedGateEnabled && !selectedResolvedSet.has(mk);
+                  // Check if it was skipped by guards (gate enabled = selectedResolvedSet was populated this frame, i.e. morphSlots.size > 0)
+                  const wasSkippedByGate = selectedResolvedSet.size > 0 && !selectedResolvedSet.has(mk);
                   const isKilled = killedMorphsRef.current.has(mk);
                   const isForceZero = forceZeroRef.current.has(mk);
                   const isLocked = deselectedLockRef.current.has(mk);
@@ -3520,7 +3594,7 @@ const featRef = useRef<AudioFeatures>({
         }
         // FAIL-OPEN: Only apply reset if Selected Gate is enabled
         if (selectedResolvedSetForReset.size > 0) {
-          applyUnselectedMorphReset(selectedResolvedSetForReset);
+          applyUnselectedMorphReset(selectedResolvedSetForReset, userKeysForReset);
         }
         if (gltfRoot) updateEyePupilGlow(gltfRoot, bloomPass, dt); else updateEyePupilGlow(null, bloomPass, dt);
         doMainRender();
@@ -3547,7 +3621,7 @@ const featRef = useRef<AudioFeatures>({
           }
           // FAIL-OPEN: Only apply reset if Selected Gate is enabled
           if (selectedResolvedSetForReset.size > 0) {
-            applyUnselectedMorphReset(selectedResolvedSetForReset);
+            applyUnselectedMorphReset(selectedResolvedSetForReset, userKeysForReset);
           }
           if (gltfRoot) updateEyePupilGlow(gltfRoot, bloomPass, 1 / 60); else updateEyePupilGlow(null, bloomPass, 1 / 60);
           doMainRender();
