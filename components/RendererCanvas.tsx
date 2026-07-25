@@ -1615,7 +1615,7 @@ const featRef = useRef<AudioFeatures>({
       let retryCount = 0;
       const MAX_RETRIES = 8; // large model (100MB+) over slow connections needs many chances, not a quick giveup
       const RETRY_DELAY_MS = 2000;
-      let fetchAbortController: AbortController | null = null;
+      let fetchAbortController: { abort: () => void } | null = null;
 
       const doHandleError = (err: unknown) => {
         if (loadIdRef.current !== thisLoadId) return;
@@ -1641,54 +1641,78 @@ const featRef = useRef<AudioFeatures>({
         if (!url) { doHandleError(new Error("No URL")); return; }
         if (loadIdRef.current !== thisLoadId) return;
 
-        // Abort any in-flight fetch before starting a new one (prevents parallel 102MB downloads)
+        // Abort any in-flight download before starting a new one (prevents parallel 102MB downloads)
         if (fetchAbortController) fetchAbortController.abort();
-        const controller = new AbortController();
-        fetchAbortController = controller;
 
         // Per-chunk timeout: if no data arrives for 60s, abort (handles iOS silent XHR stall).
         // Kept generous because the model is 100MB+ and slow/uneven connections can have gaps
         // between chunks even while the download is still progressing.
         let chunkTimeoutId: ReturnType<typeof setTimeout> | null = null;
+        let xhrRef: XMLHttpRequest | null = null;
         const resetChunkTimeout = () => {
           if (chunkTimeoutId !== null) clearTimeout(chunkTimeoutId);
-          chunkTimeoutId = setTimeout(() => controller.abort(new Error("chunk timeout")), 60000);
+          chunkTimeoutId = setTimeout(() => xhrRef?.abort(), 60000);
         };
         const clearChunkTimeout = () => {
           if (chunkTimeoutId !== null) { clearTimeout(chunkTimeoutId); chunkTimeoutId = null; }
         };
 
         try {
-          const resp = await fetch(url, { signal: controller.signal });
-          if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-
-          const contentLength = resp.headers.get("content-length");
-          const total = contentLength ? parseInt(contentLength, 10) : 0;
-          const reader = resp.body!.getReader();
-          const chunks: Uint8Array[] = [];
-          let loaded = 0;
-          resetChunkTimeout();
-
-          // eslint-disable-next-line no-constant-condition
-          while (true) {
-            const { done, value } = await reader.read();
-            if (done) break;
-            if (loadIdRef.current !== thisLoadId) { reader.cancel(); clearChunkTimeout(); return; }
-            resetChunkTimeout();
-            chunks.push(value);
-            loaded += value.byteLength;
-            if (total > 0) onAvatarLoadProgressRef.current?.(loaded / total);
+          // The CDN serves this model Brotli-compressed by default (whatever encoding the
+          // browser negotiates) and omits Content-Length entirely for compressed responses,
+          // so e.lengthComputable/e.total from the download itself can't be trusted — this is
+          // why the bar got stuck at the fake-trickle floor. Browsers aren't allowed to force
+          // an uncompressed request themselves (Accept-Encoding is a forbidden header), so the
+          // real size is fetched via our own server route instead, which isn't subject to that
+          // restriction. loaded bytes below are counted pre-decompression, but GLB is already
+          // binary and barely compresses further, so this stays visually accurate.
+          let knownTotal = 0;
+          try {
+            const sizeResp = await fetch(`/api/models/size?url=${encodeURIComponent(url)}`);
+            const sizeJson = (await sizeResp.json()) as { size: number | null };
+            if (sizeJson.size && sizeJson.size > 0) knownTotal = sizeJson.size;
+          } catch {
+            // Fall back to e.total below if this probe fails — better than no progress at all.
           }
-          clearChunkTimeout();
           if (loadIdRef.current !== thisLoadId) return;
 
-          // Concatenate chunks into single ArrayBuffer
-          const buffer = new Uint8Array(loaded);
-          let bufOffset = 0;
-          for (const chunk of chunks) { buffer.set(chunk, bufOffset); bufOffset += chunk.byteLength; }
+          // Use XMLHttpRequest instead of fetch()+ReadableStream: fetch's streaming reader is
+          // unreliable for progress across browsers on large downloads — Safari/WebKit often
+          // buffers the whole response and delivers it as one late chunk (bar jumps 3%→100%),
+          // while Content-Length isn't always readable mid-stream in other browsers (bar never
+          // moves past the initial fake trickle). XHR's onprogress (loaded/total) has been
+          // consistent across browsers for this for well over a decade.
+          const buffer: ArrayBuffer = await new Promise<ArrayBuffer>((resolve, reject) => {
+            const xhr = new XMLHttpRequest();
+            xhrRef = xhr;
+            fetchAbortController = { abort: () => xhr.abort() };
+            xhr.open("GET", url, true);
+            xhr.responseType = "arraybuffer";
+            xhr.onprogress = (e) => {
+              resetChunkTimeout();
+              const total = knownTotal || (e.lengthComputable ? e.total : 0);
+              if (total > 0) {
+                onAvatarLoadProgressRef.current?.(Math.min(1, e.loaded / total));
+              }
+            };
+            xhr.onload = () => {
+              clearChunkTimeout();
+              if (xhr.status >= 200 && xhr.status < 300 && xhr.response) {
+                resolve(xhr.response as ArrayBuffer);
+              } else {
+                reject(new Error(`HTTP ${xhr.status}`));
+              }
+            };
+            xhr.onerror = () => { clearChunkTimeout(); reject(new Error("Network error")); };
+            xhr.onabort = () => { clearChunkTimeout(); reject(new Error("aborted")); };
+            resetChunkTimeout();
+            xhr.send();
+          });
+
+          if (loadIdRef.current !== thisLoadId) return;
 
           // Parse GLB — data already in memory, no progress callback needed
-          loader.parse(buffer.buffer, "",
+          loader.parse(buffer, "",
           (gltf: GLTF) => {
             console.log("[RendererCanvas] ✅ glb loaded:", urlToLoad);
           setDbg((d) => ({ ...d, phase: "LOADED", err: "", last: "gltf loaded ✅" }));
