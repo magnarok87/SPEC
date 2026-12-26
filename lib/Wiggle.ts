@@ -545,7 +545,7 @@ export function createWiggleController(options?: WiggleParams): WiggleController
         // Convert parent world velocity to parent-local space
         if (parentBone.parent) {
           const parentParent = parentBone.parent;
-          parentParent.updateMatrixWorld(true);
+          // matrixWorld is current: getWorldPosition above updates all ancestors
           tempParentInvQuat.setFromRotationMatrix(parentParent.matrixWorld).invert();
           tempParentLocalVel.copy(tempParentWorldVel).applyQuaternion(tempParentInvQuat);
         } else {
@@ -598,8 +598,9 @@ export function createWiggleController(options?: WiggleParams): WiggleController
         tempTargetOffsetLocalR.y = Math.max(-yClamp, Math.min(yClamp, tempTargetOffsetLocalR.y));
         tempTargetOffsetLocalR.z = Math.max(-zClamp, Math.min(zClamp, tempTargetOffsetLocalR.z));
       } else {
-        // First frame: initialize
+        // First frame: initialize (measure now, or the next frame sees a jump from the origin)
         hasPrevFrame = true;
+        parentBone.getWorldPosition(tempParentWorldPos);
         tempTargetOffsetLocalL.set(0, 0, 0);
         tempTargetOffsetLocalR.set(0, 0, 0);
       }
@@ -629,7 +630,6 @@ export function createWiggleController(options?: WiggleParams): WiggleController
           // Convert parent world velocity to parent-local space
           if (butParentBone.parent) {
             const butParentParent = butParentBone.parent;
-            butParentParent.updateMatrixWorld(true);
             tempButParentInvQuat.setFromRotationMatrix(butParentParent.matrixWorld).invert();
             tempButParentLocalVel.copy(tempButParentWorldVel).applyQuaternion(tempButParentInvQuat);
           } else {
@@ -681,8 +681,9 @@ export function createWiggleController(options?: WiggleParams): WiggleController
           tempTargetOffsetLocalButRight.y = Math.max(-yClamp, Math.min(yClamp, tempTargetOffsetLocalButRight.y));
           tempTargetOffsetLocalButRight.z = Math.max(-zClamp, Math.min(zClamp, tempTargetOffsetLocalButRight.z));
         } else {
-          // First frame: initialize
+          // First frame: initialize (see breast)
           hasButPrevFrame = true;
+          butParentBone.getWorldPosition(tempButParentWorldPos);
           tempTargetOffsetLocalButLeft.set(0, 0, 0);
           tempTargetOffsetLocalButRight.set(0, 0, 0);
         }

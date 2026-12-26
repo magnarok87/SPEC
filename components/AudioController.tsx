@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AUDIO_TUNING, FeatureTuning, LegacyOnsetTuning } from "../lib/audioTuning";
 import { initSlowBrain, runSlowBrain, resetSlowBrain, type AiFeatures } from "../lib/slowBrain";
 import DebugPanel from "./DebugPanel";
@@ -48,13 +48,23 @@ export type LightingRawFeatures = {
 };
 
 type Props = {
-  demoUrl: string;
   onFeatures: (f: AudioFeatures, analysisGain?: number, auto?: AudioFeatures, raw?: LightingRawFeatures, ai?: AiFeatures) => void; // Hot features + analysisGain + optional auto + optional raw (lighting) + optional AI features (World Data)
   onPlayState?: (playing: boolean) => void;
   /** Notify parent when input selection changes (e.g. "worldData" vs device id). */
   onInputChange?: (selectedId: string) => void;
-  /** World Data: values sent to parameters (source id → 0..1). DebugPanel shows these so they match the parameter panel. */
-  worldDataParameterValues?: Record<string, number>;
+  /** World Data: reads the values sent to parameters (source id → 0..1). DebugPanel shows these so they match the parameter panel. */
+  getWorldParameterValues?: () => Record<string, number>;
+};
+
+type SpectrumTheme = {
+  key: string;
+  bg: string;
+  border: string;
+  line: string;
+  grid: string;
+  gridVisible: boolean;
+  label: string;
+  barThickness: number;
 };
 
 const clamp01 = (x: number) => Math.max(0, Math.min(1, x));
@@ -202,16 +212,14 @@ function runLegacyOnsetEngine(
   return shaped;
 }
 
-export default function AudioController({ demoUrl, onFeatures, onPlayState, onInputChange, worldDataParameterValues }: Props) {
+function AudioController({ onFeatures, onPlayState, onInputChange, getWorldParameterValues }: Props) {
   // WebAudio
   const ctxRef = useRef<AudioContext | null>(null);
   const analyserHotRef = useRef<AnalyserNode | null>(null); // Hot analyser (after analysisGain, for parameters/avatar)
   const analyserLightRef = useRef<AnalyserNode | null>(null); // Light analyser (after lightInputTrimGain + lightAgcGain, for lighting only)
 
   const mediaStreamRef = useRef<MediaStream | null>(null);
-  const sourceNodeRef = useRef<MediaStreamAudioSourceNode | MediaElementAudioSourceNode | null>(null);
-
-  const audioElRef = useRef<HTMLAudioElement | null>(null);
+  const sourceNodeRef = useRef<MediaStreamAudioSourceNode | null>(null);
 
   // Separate gains
   const analysisGainRef = useRef<GainNode | null>(null); // For avatar/parameters (Pipeline A)
@@ -224,8 +232,6 @@ export default function AudioController({ demoUrl, onFeatures, onPlayState, onIn
   // Slow AI brain state
   const aiFeaturesRef = useRef<AiFeatures | null>(null); // Current AI features
   const lastAiUpdateRef = useRef<number>(0);
-  const audioRingBufferRef = useRef<Float32Array | null>(null); // Ring buffer for audio samples
-  const ringBufferWritePosRef = useRef<number>(0); // Write position in ring buffer
   const aiInitializedRef = useRef<boolean>(false); // Whether AI brain is initialized
 
   // ✅ Non-generic typed arrays (fixes ArrayBufferLike TS issue)
@@ -368,11 +374,27 @@ const onsetPulseRef = useRef({
     }
   }, []);
 
-  // Helper to read CSS variable from element
-  const getCSSVar = useCallback((element: HTMLElement | null, varName: string, fallback: string): string => {
-    if (!element) return fallback;
-    const value = getComputedStyle(element).getPropertyValue(varName).trim();
-    return value || fallback;
+  // Spectrum colors come from CSS variables. Reading computed style is expensive, so it is done
+  // only when the theme (body class) or window size changes, not on every draw.
+  const spectrumThemeRef = useRef<SpectrumTheme | null>(null);
+  const getSpectrumTheme = useCallback((wrapper: HTMLElement | null): SpectrumTheme => {
+    const key = `${document.body.className}|${window.innerWidth}x${window.innerHeight}`;
+    const cached = spectrumThemeRef.current;
+    if (cached && cached.key === key) return cached;
+    const style = wrapper ? getComputedStyle(wrapper) : null;
+    const read = (varName: string, fallback: string) => style?.getPropertyValue(varName).trim() || fallback;
+    const theme: SpectrumTheme = {
+      key,
+      bg: read("--wf-bg", "rgba(0,0,0,0.28)"),
+      border: read("--wf-border", "rgba(255,255,255,0.08)"),
+      line: read("--wf-line-color", "rgba(255,78,66,0.92)"),
+      grid: read("--wf-grid-color", "rgba(255,255,255,0.06)"),
+      gridVisible: parseFloat(read("--wf-grid-visible", "1")) > 0.5,
+      label: read("--ui-muted", "rgba(255,255,255,0.35)"),
+      barThickness: parseFloat(read("--wf-bar-thickness", "1")),
+    };
+    spectrumThemeRef.current = theme;
+    return theme;
   }, []);
 
   const drawSpectrum = useCallback((mag: Uint8Array, sampleRate: number, fftSize: number, fadeAlpha: number = 1) => {
@@ -389,11 +411,8 @@ const onsetPulseRef = useRef({
     ctx.clearRect(0, 0, w, h);
 
     // Read theme variables
-    const bgColor = getCSSVar(wrapper, "--wf-bg", "rgba(0,0,0,0.28)");
-    const borderColor = getCSSVar(wrapper, "--wf-border", "rgba(255,255,255,0.08)");
-    const lineColor = getCSSVar(wrapper, "--wf-line-color", "rgba(255,78,66,0.92)");
-    const gridColor = getCSSVar(wrapper, "--wf-grid-color", "rgba(255,255,255,0.06)");
-    const gridVisible = parseFloat(getCSSVar(wrapper, "--wf-grid-visible", "1")) > 0.5;
+    const theme = getSpectrumTheme(wrapper);
+    const { bg: bgColor, border: borderColor, line: lineColor, grid: gridColor, gridVisible, barThickness } = theme;
 
     // background
     ctx.fillStyle = bgColor;
@@ -433,7 +452,7 @@ const onsetPulseRef = useRef({
       }
 
       const label = f >= 1000 ? `${(f / 1000).toFixed(f === 1000 ? 0 : 1)}k` : `${f}`;
-      ctx.fillStyle = getCSSVar(wrapper, "--ui-muted", "rgba(255,255,255,0.35)");
+      ctx.fillStyle = theme.label;
       ctx.fillText(label, x + 4, 4);
     }
 
@@ -445,7 +464,6 @@ const onsetPulseRef = useRef({
 
     ctx.fillStyle = lineColor;
 
-    const barThickness = parseFloat(getCSSVar(wrapper, "--wf-bar-thickness", "1"));
     for (let i = 0; i < barCount; i++) {
       const x0 = i * barW;
       const tMid = (x0 + barW * 0.5) / w;
@@ -469,7 +487,7 @@ const onsetPulseRef = useRef({
       ctx.lineTo(w, h - 0.5);
       ctx.stroke();
     }
-  }, [getCSSVar]);
+  }, [getSpectrumTheme]);
 
   // ---------- Device enumeration ----------
   const refreshDevices = useCallback(async () => {
@@ -540,12 +558,6 @@ const onsetPulseRef = useRef({
     if (ms) ms.getTracks().forEach((t) => t.stop());
     mediaStreamRef.current = null;
 
-    try {
-      audioElRef.current?.pause();
-    } catch (e) {
-      if (process.env.NODE_ENV !== "production") console.warn("[AudioController] teardownSource pause", e);
-    }
-
     // reset adaptive trackers
     rmsPeakRef.current = 0.01; // Start lower to allow more headroom
     rmsPeakAutoRef.current = 0.02;
@@ -583,7 +595,7 @@ const onsetPulseRef = useRef({
   }, [onPlayState, drawSpectrum]);
 
   const buildGraphWithNode = useCallback(
-    async (sourceNode: MediaStreamAudioSourceNode | MediaElementAudioSourceNode) => {
+    async (sourceNode: MediaStreamAudioSourceNode) => {
       // Use the sourceNode's context to ensure all nodes are from the same context
       const ctx = sourceNode.context;
 
@@ -646,9 +658,6 @@ const onsetPulseRef = useRef({
           aiInitializedRef.current = true;
         });
         resetSlowBrain();
-        // Initialize ring buffer: 16kHz * 2 seconds = 32000 samples (oversized for safety)
-        audioRingBufferRef.current = new Float32Array(32000);
-        ringBufferWritePosRef.current = 0;
         aiFeaturesRef.current = null;
         lastAiUpdateRef.current = 0;
       }
@@ -679,6 +688,10 @@ const onsetPulseRef = useRef({
 
     const stream = await navigator.mediaDevices.getUserMedia(constraints);
     mediaStreamRef.current = stream;
+    // Input unplugged or revoked while running: stop cleanly instead of freezing on the last values
+    stream.getAudioTracks()[0]?.addEventListener("ended", () => {
+      if (mediaStreamRef.current === stream) void teardownSource();
+    });
 
     // Create sourceNode from the context
     const src = ctx.createMediaStreamSource(stream);
@@ -1089,61 +1102,29 @@ const onsetPulseRef = useRef({
         flatnessRaw: flatnessLight, // Spectral flatness 200-8000 Hz (for noise detection)
       };
       
-      // Update prevMag for next frame
-      for (let i = 0; i < freqLight.length; i++) {
-        prevMagLight[i] = freqLight[i] / 255;
-      }
+      // ============================================================================
+      // SLOW AI BRAIN: update periodically from DSP features
+      // ============================================================================
+      // Check if it's time to update AI brain
+      const updateIntervalMs = AUDIO_TUNING.lighting.aiMix.updateIntervalMs;
+      const timeSinceLastUpdate = now - lastAiUpdateRef.current;
       
-      // ============================================================================
-      // SLOW AI BRAIN: Collect audio samples in ring buffer and update periodically
-      // ============================================================================
-      const ringBuffer = audioRingBufferRef.current;
-      if (ringBuffer) {
-        // Collect samples from timeLight into ring buffer
-        // Downsample to 16kHz if needed (sampleRate might be 44.1kHz or 48kHz)
-        const targetSampleRate = 16000;
-        const downsampleRatio = sr / targetSampleRate;
-        const samplesToAdd = Math.floor(timeLight.length / downsampleRatio);
+      if (timeSinceLastUpdate >= updateIntervalMs) {
+        // Compute DSP features for fallback heuristic
+        const dspFeatures = {
+          rms: rmsLight,
+          low: lowLight,
+          mid: midLight,
+          high: highLight,
+          flux: fluxLight,
+          centroid: centroidLight,
+          onsetRate: (featStateRef.current.onsetLow + featStateRef.current.onsetHigh) * 10.0, // Approximate pulses/sec
+        };
         
-        for (let i = 0; i < samplesToAdd; i++) {
-          const srcIdx = Math.floor(i * downsampleRatio);
-          const sample = timeLight[srcIdx] || 0;
-          ringBuffer[ringBufferWritePosRef.current] = sample;
-          ringBufferWritePosRef.current = (ringBufferWritePosRef.current + 1) % ringBuffer.length;
-        }
-        
-        // Check if it's time to update AI brain
-        const updateIntervalMs = AUDIO_TUNING.lighting.aiMix.updateIntervalMs;
-        const timeSinceLastUpdate = now - lastAiUpdateRef.current;
-        
-        if (timeSinceLastUpdate >= updateIntervalMs) {
-          // Extract 1 second of audio (16000 samples at 16kHz)
-          const chunkLength = 16000;
-          const pcm16kMono = new Float32Array(chunkLength);
-          
-          // Read from ring buffer (most recent chunkLength samples)
-          const readStart = (ringBufferWritePosRef.current - chunkLength + ringBuffer.length) % ringBuffer.length;
-          for (let i = 0; i < chunkLength; i++) {
-            const idx = (readStart + i) % ringBuffer.length;
-            pcm16kMono[i] = ringBuffer[idx];
-          }
-          
-          // Compute DSP features for fallback heuristic
-          const dspFeatures = {
-            rms: rmsLight,
-            low: lowLight,
-            mid: midLight,
-            high: highLight,
-            flux: fluxLight,
-            centroid: centroidLight,
-            onsetRate: (featStateRef.current.onsetLow + featStateRef.current.onsetHigh) * 10.0, // Approximate pulses/sec
-          };
-          
-          // Run slow brain inference
-          const aiFeatures = runSlowBrain(pcm16kMono, dspFeatures);
-          aiFeaturesRef.current = aiFeatures;
-          lastAiUpdateRef.current = now;
-        }
+        // Run slow brain inference
+        const aiFeatures = runSlowBrain(dspFeatures);
+        aiFeaturesRef.current = aiFeatures;
+        lastAiUpdateRef.current = now;
       }
     }
 
@@ -1172,14 +1153,13 @@ const onsetPulseRef = useRef({
     rafRef.current = requestAnimationFrame(tick);
   }, [bands, analyserCfg, computeBandEnergy, computeCentroidSpread, computeSpectralFlux, drawSpectrum]);
 
+  const startingRef = useRef(false);
   const start = useCallback(async () => {
+    // A second click while the browser asks for microphone access must not build a second graph
+    if (startingRef.current) return;
+    startingRef.current = true;
     try {
-      await teardownSource();
-
-      const ctx = await ensureContext();
-      if (ctx.state !== "running") await ctx.resume();
-
-      await startMic();
+      await startMic(); // tears down any previous source first
 
       // Reset timestamp to prevent huge dt jump when resuming after tab was hidden
       // This prevents AGC gain spikes and state jumps
@@ -1200,8 +1180,10 @@ const onsetPulseRef = useRef({
     } catch (e: any) {
       console.error(e);
       alert(e?.message ?? String(e));
+    } finally {
+      startingRef.current = false;
     }
-  }, [ensureContext, onPlayState, refreshDevices, startMic, teardownSource, tick]);
+  }, [onPlayState, refreshDevices, startMic, tick]);
 
   const stop = useCallback(async () => {
     await teardownSource();
@@ -1239,7 +1221,6 @@ const onsetPulseRef = useRef({
       <div style={{ fontWeight: 200, fontSize: 13, textAlign: "center", opacity: 0.9, marginBottom: 2, flexShrink: 0, color: "rgba(224, 224, 224, 1)" }}>
         {selectedLabel}
       </div>
-      <audio ref={audioElRef} src={demoUrl} preload="auto" />
 
       {/* Spectrum: waveform always; World Data = DebugPanel inside this container only */}
       <div
@@ -1257,7 +1238,7 @@ const onsetPulseRef = useRef({
         <canvas ref={spectrumCanvasRef} style={{ width: "100%", height: "100%", display: "block" }} />
         {selectedDeviceId === "worldData" && (
           <div style={{ position: "absolute", inset: 0, overflow: "auto" }}>
-            <DebugPanel docked parameterValues={worldDataParameterValues} />
+            <DebugPanel docked getParameterValues={getWorldParameterValues} />
           </div>
         )}
       </div>
@@ -1341,3 +1322,6 @@ const onsetPulseRef = useRef({
     </div>
   );
 }
+
+// Memoized: the page mounts this several times, and its props are stable
+export default memo(AudioController);

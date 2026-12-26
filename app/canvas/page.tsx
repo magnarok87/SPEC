@@ -62,20 +62,34 @@ export default function CanvasOnlyPage() {
       // no AudioContext
     }
 
+    let releaseLock: () => void = () => {};
     if (typeof navigator !== "undefined" && navigator.locks?.request) {
-      navigator.locks.request("canvas-only-keepalive", () => new Promise(() => {})).catch(() => {});
+      const held = new Promise<void>((resolve) => { releaseLock = resolve; });
+      navigator.locks.request("canvas-only-keepalive", () => held).catch(() => {});
     }
 
     // Worker-driven present: worker thread is often throttled less than main in background
     let worker: Worker | null = null;
+    let workerUrl = "";
     const workerCode = `setInterval(() => postMessage('tick'), ${Math.round(1000 / PRESENT_FPS)});`;
     try {
       const blob = new Blob([workerCode], { type: "application/javascript" });
-      worker = new Worker(URL.createObjectURL(blob));
+      workerUrl = URL.createObjectURL(blob);
+      worker = new Worker(workerUrl);
       worker.onmessage = () => present();
+      worker.onerror = () => {
+        worker?.terminate();
+        worker = null;
+        startIntervalPresent();
+      };
     } catch {
       worker = null;
     }
+
+    // Fallback when the worker is unavailable (running both would draw every frame twice)
+    const startIntervalPresent = () => {
+      if (!intervalId) intervalId = window.setInterval(present, 1000 / PRESENT_FPS);
+    };
 
     const present = () => {
       if (!lastFrameCanvas || !ctx) return;
@@ -111,12 +125,13 @@ export default function CanvasOnlyPage() {
       if (canvas.width !== w || canvas.height !== h) {
         canvas.width = w;
         canvas.height = h;
-        if (lastFrameCanvas) lastFrameCanvas.width = w;
-        if (lastFrameCanvas) lastFrameCanvas.height = h;
       }
       if (!lastFrameCanvas) lastFrameCanvas = document.createElement("canvas");
-      lastFrameCanvas.width = w;
-      lastFrameCanvas.height = h;
+      // Setting the size reallocates the canvas, so only do it on change
+      if (lastFrameCanvas.width !== w || lastFrameCanvas.height !== h) {
+        lastFrameCanvas.width = w;
+        lastFrameCanvas.height = h;
+      }
       const offCtx = lastFrameCanvas.getContext("2d", { alpha: false });
       // Zero-lag: draw new frame to screen first, then update buffer for interval fallback
       ctx.drawImage(bitmap, 0, 0);
@@ -135,7 +150,7 @@ export default function CanvasOnlyPage() {
     }
 
     if (streamActive) {
-      intervalId = window.setInterval(present, 1000 / PRESENT_FPS);
+      if (!worker) startIntervalPresent();
       if (process.env.NODE_ENV !== "production") {
         console.log("[canvas-only] scheduler = interval (stream active), hidden=" + (typeof document !== "undefined" ? document.hidden : false) + ", focus=" + (typeof document !== "undefined" ? document.hasFocus() : false));
       }
@@ -149,6 +164,10 @@ export default function CanvasOnlyPage() {
       try {
         silentOscillator?.stop();
       } catch {}
+      audioContext?.close().catch(() => {});
+      window.removeEventListener("click", resumeAudio);
+      releaseLock();
+      if (workerUrl) URL.revokeObjectURL(workerUrl);
       window.removeEventListener("message", onMessage);
       if (typeof document !== "undefined") {
         document.removeEventListener("visibilitychange", onVisibilityChange);

@@ -13,16 +13,18 @@ import type { OutfitOption } from "../../lib/avatars/outfitTypes";
 import {
   ParameterId,
   getParameterSettings,
-  saveParameterSetting,
+  getSavedParameterSettings,
+  saveParameterSettings,
   ParameterSettingsMap,
 } from "../../lib/parameterStorage";
 import { computeUiParameters } from "../../lib/audioTuning";
 import { initCanvasStateSync, openCanvasOnlyWindow } from "../../lib/canvasStateSync";
 import VuMeter from "../../components/VuMeter";
 import AvatarLoadingBar from "../../components/AvatarLoadingBar";
-import { getLightConfigs, setLightConfig, type LightConfigs, type AudioParameter } from "../../lib/lightStorage";
+import { getLightConfigs, setLightConfigs, type LightConfigs, type AudioParameter } from "../../lib/lightStorage";
 import { computeAutoLighting } from "../../lib/lighting/lightingDirector";
 import { DataDrivers } from "../../lib/drivers/DataDrivers";
+import { createLiveValue, useLiveValue, type LiveValue } from "../../lib/liveValue";
 import { computeInfluences } from "../../lib/drivers/influence";
 
 /** World Data mode: first 7 params map to world sources. */
@@ -272,6 +274,72 @@ function lerpFeatures(a: AudioFeatures, b: AudioFeatures, t: number): AudioFeatu
   return out;
 }
 
+/** Shows one live number without re-rendering the page around it. */
+function LiveFeatureText({ live, featureKey }: { live: LiveValue<AudioFeatures>; featureKey: FeatureKey }) {
+  return <>{useLiveValue(live, (f) => (f[featureKey] ?? 0).toFixed(2))}</>;
+}
+
+/** HIG status line: live INTENSITY and whether the gate is open. */
+function HigStatus({ intensity }: { intensity: LiveValue<number> }) {
+  const text = useLiveValue(intensity, (v) => clamp01(v).toFixed(2));
+  const gateOpen = useLiveValue(intensity, (v) => clamp01(v) >= 0.5);
+  return (
+    <div style={{
+      fontSize: 9,
+      fontFamily: "monospace",
+      opacity: 0.6,
+      color: gateOpen ? "rgb(100,255,100)" : "rgb(255,100,100)",
+      padding: "2px 4px",
+      background: "rgba(0,0,0,0.3)",
+      borderRadius: 4,
+      marginTop: -4,
+      textAlign: "right",
+      alignSelf: "flex-end",
+    }}>
+      {text} {gateOpen ? "OPEN" : "MUTED"}
+    </div>
+  );
+}
+
+/** Light slider: the manual value, or the live audio value when the light is audio-mapped. */
+function LightSlider({
+  config,
+  computedParameters,
+  onManualChange,
+}: {
+  config: LightConfigs[string];
+  computedParameters: LiveValue<Record<string, number>>;
+  onManualChange: (value: number) => void;
+}) {
+  // Single source of truth: isAudioMapped derived directly from current mapping value
+  const isAudioMapped = config?.modSource !== "Manual";
+  const value = useLiveValue(computedParameters, (params) =>
+    isAudioMapped ? Math.round((params[config.modSource] || 0) * 100) : (config?.baseIntensity ?? 50)
+  );
+  return (
+    <input
+      type="range"
+      min={0}
+      max={100}
+      step={1}
+      value={value}
+      onChange={(e) => {
+        // Only allow changes in Manual mode
+        if (!isAudioMapped) onManualChange(Number(e.target.value));
+      }}
+      disabled={isAudioMapped}
+      style={{
+        flex: 1,
+        accentColor: "var(--ui-accent)",
+        opacity: isAudioMapped ? 0.5 : 1,
+        cursor: isAudioMapped ? "not-allowed" : "pointer",
+      }}
+    />
+  );
+}
+
+const noop = () => {};
+
 export default function PlayPage() {
   /** Global gain (affects waveform + avatar, not volume) */
   const GLOBAL_GAIN = 1.25;
@@ -279,26 +347,14 @@ export default function PlayPage() {
 
   const DEBUG_TRIG = false;
 
-  const [uiFeatures, setUiFeatures] = useState<AudioFeatures>(ZERO_FEATURES);
-  const [avatarFeatures, setAvatarFeatures] = useState<AudioFeatures>(ZERO_FEATURES);
-
-  // Computed UI parameters (for lighting modulation)
-  const [computedParameters, setComputedParameters] = useState<Record<ParameterId, number>>({
-    Energy: 0,
-    LOW: 0,
-    MID: 0,
-    HIGH: 0,
-    Beat: 0,
-    Kick: 0,
-    Density: 0,
-    Noise: 0,
-    Motion: 0,
-    Brightness: 0,
-  });
-  
-  // VU meter values (computed from audio for display only, not used for lighting)
-  const [vuIntensity, setVuIntensity] = useState(0);
-  const [vuMood, setVuMood] = useState(0);
+  // Live audio values. Deliberately not React state: they change many times per second, and
+  // only the renderer and a few small components need them (see lib/liveValue.ts).
+  const [avatarFeaturesLive] = useState(() => createLiveValue<AudioFeatures>(ZERO_FEATURES));
+  // Computed UI parameters + INTENSITY and MOOD (for lighting modulation)
+  const [computedParametersLive] = useState(() => createLiveValue<Record<string, number>>({}));
+  // VU meter values (INTENSITY also drives HIG)
+  const [vuIntensityLive] = useState(() => createLiveValue(0));
+  const [vuMoodLive] = useState(() => createLiveValue(0));
   const lastVuUpdateRef = useRef<number>(0);
   
   // View mode toggle: RAW shows raw analysis, MAPPED shows post-processed parameter values
@@ -390,7 +446,9 @@ export default function PlayPage() {
       clearInterval(avatarLoadFakeProgressRef.current);
       avatarLoadFakeProgressRef.current = null;
     }
-    setAvatarLoadProgress(progress);
+    // Whole percent only: a 100MB+ download reports progress many times per second,
+    // and every new value re-renders the page while the model is loading.
+    setAvatarLoadProgress(Math.floor(progress * 100) / 100);
   }, []);
 
   const onAvatarLoadComplete = useCallback(() => {
@@ -406,16 +464,6 @@ export default function PlayPage() {
   // Still uses FeatureKey for backwards compatibility with RendererCanvas
   const [featureToMorph, setFeatureToMorph] = useState<Partial<Record<FeatureKey, string[]>>>({});
   
-  // Event-based deselection: emit exact morph keys that were deselected
-  // This is more reliable than diffing in RendererCanvas
-  const [deselectedEventId, setDeselectedEventId] = useState(0);
-  const [deselectedMorphKeys, setDeselectedMorphKeys] = useState<string[]>([]);
-  
-  // Event-based selection: emit exact morph keys that were selected
-  // This ensures unkill only happens on explicit UI selection, not stale routing
-  const [selectedEventId, setSelectedEventId] = useState(0);
-  const [selectedMorphKeysFromEvent, setSelectedMorphKeysFromEvent] = useState<string[]>([]);
-
   // Parameter settings: sensitivity and invert per parameter (React state for UI)
   // Initialize with empty object to avoid hydration mismatch (load from localStorage in useEffect)
   const [parameterSettings, setParameterSettings] = useState<Partial<Record<ParameterId, { sensitivity: number; invert: boolean; HIG: boolean; art: boolean }>>>({});
@@ -460,14 +508,9 @@ export default function PlayPage() {
   const appRootCompactRef = useRef<HTMLDivElement | null>(null);
   const inputMeasureRef = useRef<HTMLDivElement | null>(null);
   
-  // HIG uses INTENSITY from lighting system (vuIntensity) - this is the actual INTENSITY value
-  // Defined as a regular function to access current state values
-  const getCurrentIntensityForHIG = () => {
-    // Always use vuIntensity (INTENSITY from computeAutoLighting) - this is the actual intensity value
-    // vuIntensity is computed from computeAutoLighting and represents the real-time INTENSITY
-    return clamp01(vuIntensity);
-  };
-  
+  // HIG uses INTENSITY from computeAutoLighting (the same value as the VU meter)
+  const getCurrentIntensityForHIG = useCallback(() => clamp01(vuIntensityLive.current), [vuIntensityLive]);
+
   // Ref to store the freshly computed intensity for HIG (updated in audio loop before mapParametersToFeatures)
   const currentIntensityRef = useRef<number>(0);
 
@@ -489,12 +532,8 @@ export default function PlayPage() {
 
   // Save parameter settings to localStorage when they change
   useEffect(() => {
-    for (const paramId of PARAMETER_IDS) {
-      const settings = parameterSettings[paramId];
-      if (settings) {
-        saveParameterSetting(paramId, settings);
-      }
-    }
+    if (Object.keys(parameterSettings).length === 0) return; // not loaded yet
+    saveParameterSettings({ ...getSavedParameterSettings(), ...parameterSettings });
   }, [parameterSettings]);
 
   // Mobile only: measure INPUT tab content (offscreen ghost) once at mount + on resize; lock --bottomH for all tabs
@@ -780,9 +819,7 @@ export default function PlayPage() {
   
   // Update localStorage when configs change
   useEffect(() => {
-    for (const [lightId, config] of Object.entries(lightConfigs)) {
-      setLightConfig(lightId, config);
-    }
+    setLightConfigs({ ...getLightConfigs(), ...lightConfigs });
   }, [lightConfigs]);
   
   // Available audio parameters for dropdown
@@ -834,6 +871,35 @@ export default function PlayPage() {
   // Fade state: interpolate from->to over duration. Retarget on new toggle (no jump).
   type WireframeFade = { from: Record<string, number>; to: Record<string, number>; startTime: number; duration: number };
   const wireframeFadeRef = useRef<WireframeFade | null>(null);
+  const wireframeFadeRafRef = useRef(0);
+
+  // RAF: drive wireframe light fade (delta-time, framerate-independent). Runs only during a fade.
+  const runWireframeFade = useCallback(() => {
+    cancelAnimationFrame(wireframeFadeRafRef.current);
+    const tick = () => {
+      const fade = wireframeFadeRef.current;
+      if (!fade) return;
+      const t = Math.max(0, Math.min(1, (performance.now() - fade.startTime) / fade.duration));
+
+      setLightConfigsState((prev) => {
+        const next = { ...prev };
+        for (const id of Object.keys(fade.from)) {
+          if (!prev[id]) continue;
+          const v = fade.from[id] + ((fade.to[id] ?? fade.from[id]) - fade.from[id]) * t;
+          next[id] = { ...prev[id], baseIntensity: Math.max(0, Math.min(100, v)) };
+        }
+        return next;
+      });
+
+      if (t >= 1) {
+        wireframeFadeRef.current = null;
+        return;
+      }
+      wireframeFadeRafRef.current = requestAnimationFrame(tick);
+    };
+    wireframeFadeRafRef.current = requestAnimationFrame(tick);
+  }, []);
+  useEffect(() => () => cancelAnimationFrame(wireframeFadeRafRef.current), []);
 
   // Wireframe toggle: start 1s fade (replace instant set)
   useEffect(() => {
@@ -871,6 +937,7 @@ export default function PlayPage() {
       const to: Record<string, number> = {};
       for (const id of LIGHT_IDS) to[id] = 0;
       wireframeFadeRef.current = { from, to, startTime: now, duration: WIREFRAME_FADE_DURATION_MS };
+      runWireframeFade();
     } else if (!isOn && wasOn === true) {
       let snap = prevLightingRef.current;
       if (!snap) {
@@ -889,43 +956,10 @@ export default function PlayPage() {
           to[id] = Math.max(0, Math.min(100, snap![id] ?? 50));
         }
         wireframeFadeRef.current = { from, to, startTime: now, duration: WIREFRAME_FADE_DURATION_MS };
+        runWireframeFade();
       }
     }
-  }, [wireframeEnabled]);
-
-  // RAF: drive wireframe light fade (delta-time, framerate-independent)
-  useEffect(() => {
-    let rafId = 0;
-    const tick = () => {
-      const fade = wireframeFadeRef.current;
-      if (!fade) {
-        rafId = requestAnimationFrame(tick);
-        return;
-      }
-      const now = performance.now();
-      const elapsed = now - fade.startTime;
-      const t = Math.max(0, Math.min(1, elapsed / fade.duration));
-
-      setLightConfigsState((prev) => {
-        const next = { ...prev };
-        for (const id of LIGHT_IDS) {
-          const fromVal = fade.from[id] ?? prev[id]?.baseIntensity ?? 50;
-          const toVal = fade.to[id] ?? fromVal;
-          const v = fromVal + (toVal - fromVal) * t;
-          const clamped = Math.max(0, Math.min(100, v));
-          if (prev[id]) next[id] = { ...prev[id], baseIntensity: clamped };
-        }
-        lightConfigsRef.current = next;
-        return next;
-      });
-
-      if (t >= 1) wireframeFadeRef.current = null;
-
-      rafId = requestAnimationFrame(tick);
-    };
-    rafId = requestAnimationFrame(tick);
-    return () => cancelAnimationFrame(rafId);
-  }, []);
+  }, [wireframeEnabled, runWireframeFade]);
 
   // playing ref (AudioController tells us start/stop)
   const isPlayingRef = useRef(false);
@@ -942,21 +976,19 @@ export default function PlayPage() {
   }, [isWorldData]);
 
   // World Data: values sent to parameters, keyed by source id – passed to DebugPanel so it matches parameter panel
-  const worldDataParameterValues = useMemo(() => {
-    if (!isWorldData) return undefined;
+  const getWorldParameterValues = useCallback(() => {
     const out: Record<string, number> = {};
     for (const [fk, src] of Object.entries(WORLD_FEATURE_TO_SOURCE)) {
-      out[src] = clamp01((avatarFeatures[fk as FeatureKey] as number) ?? 0);
+      out[src] = clamp01((avatarFeaturesLive.current[fk as FeatureKey] as number) ?? 0);
     }
     return out;
-  }, [isWorldData, avatarFeatures]);
+  }, [avatarFeaturesLive]);
 
   // histogram history - ring buffer (fixed size + writeIndex, no push/shift O(n))
   const HISTORY = 40;
   const PARAM_UPDATE_MS = 45; // same rate for audio and world data parameter/waveform
   const rawHistoryRef = useRef<{ buf: Record<FeatureKey, number[]>; writeIndex: number } | null>(null);
   const mappedHistoryRef = useRef<{ buf: Record<FeatureKey, number[]>; writeIndex: number } | null>(null);
-  const prevUiFeaturesRef = useRef<AudioFeatures | null>(null);
   const prevAvatarFeaturesRef = useRef<AudioFeatures | null>(null);
   const prevComputedParametersRef = useRef<Record<string, number> | null>(null);
   useEffect(() => {
@@ -1004,14 +1036,14 @@ export default function PlayPage() {
       m.writeIndex = wi;
       if (featuresDiffAboveEpsilon(prevAvatarFeaturesRef.current, out)) {
         prevAvatarFeaturesRef.current = out;
-        setAvatarFeatures(out);
+        avatarFeaturesLive.set(out);
       }
       // Drive trigger/loop/random from world data (same path as audio)
       onFeaturesRef.current(out, 1.0);
     };
     const id = setInterval(tick, WORLD_UPDATE_MS);
     return () => clearInterval(id);
-  }, [isWorldData]);
+  }, [isWorldData, avatarFeaturesLive]);
 
   const canvasMapRef = useRef<Partial<Record<FeatureKey, HTMLCanvasElement | null>>>({});
 
@@ -1040,11 +1072,6 @@ export default function PlayPage() {
       for (const k of FEATURE_KEYS) m.buf[k]?.fill(0);
       m.writeIndex = 0;
     }
-  };
-
-  const applyInvertValue = (k: FeatureKey, v: number) => {
-    const inv = !!invertRef.current[k];
-    return inv ? 1 - v : v;
   };
 
   /**
@@ -1095,9 +1122,9 @@ export default function PlayPage() {
     out.centroid = computedParams.Brightness;
     
     return out;
-  }, []); // Empty deps - reads from refs, no stale closures
+  }, [getCurrentIntensityForHIG]); // Reads from refs, no stale closures
 
-  const applyInvertAndGain = (f: AudioFeatures): AudioFeatures => {
+  const applyInvertAndGain = useCallback((f: AudioFeatures): AudioFeatures => {
     // First map parameters to features with sensitivity/invert
     const mapped = mapParametersToFeatures(f);
     
@@ -1106,16 +1133,22 @@ export default function PlayPage() {
     for (const k of FEATURE_KEYS) {
       const raw = clamp01((out[k] as number) ?? 0);
       const gained = clamp01(raw * GLOBAL_GAIN);
-      out[k] = clamp01(applyInvertValue(k, gained)) as any;
+      out[k] = clamp01(invertRef.current[k] ? 1 - gained : gained);
     }
     return out;
-  };
+  }, [mapParametersToFeatures]);
 
   const startSmoothDecay = useCallback(() => {
-    fadeFromFeaturesRef.current = avatarFeatures;
+    fadeFromFeaturesRef.current = avatarFeaturesLive.current;
     decayActiveRef.current = true;
     decayStartRef.current = performance.now();
-  }, [avatarFeatures]);
+  }, [avatarFeaturesLive]);
+
+  const handlePlayState = useCallback((playing: boolean) => {
+    isPlayingRef.current = playing;
+    setAudioRunning(playing);
+    if (!playing) startSmoothDecay();
+  }, [startSmoothDecay]);
 
   // throttles
   const UI_FPS = 12;
@@ -1374,15 +1407,11 @@ export default function PlayPage() {
     // UI + avatar driving (in World Data mode avatarFeatures is driven by world tick, not audio)
     if (now - lastUiTsRef.current >= 1000 / UI_FPS) {
       lastUiTsRef.current = now;
-      if (!isLightingOnlyCall && featuresDiffAboveEpsilon(prevUiFeaturesRef.current, f)) {
-        prevUiFeaturesRef.current = f;
-        setUiFeatures(f);
-      }
       if (!isWorldDataRef.current) {
         const avatarF = applyInvertAndGain(f);
         if (featuresDiffAboveEpsilon(prevAvatarFeaturesRef.current, avatarF)) {
           prevAvatarFeaturesRef.current = avatarF;
-          setAvatarFeatures(avatarF);
+          avatarFeaturesLive.set(avatarF);
         }
       }
       
@@ -1397,12 +1426,12 @@ export default function PlayPage() {
           // Guard against NaN/Infinity
           intensity = Number.isFinite(lighting.INTENSITY) ? lighting.INTENSITY : 0;
           mood = Number.isFinite(lighting.MOOD) ? lighting.MOOD : 0;
-          setVuIntensity(intensity);
-          setVuMood(mood);
+          vuIntensityLive.set(intensity);
+          vuMoodLive.set(mood);
         } catch (err) {
           console.error("[PlayPage] Error computing lighting:", err);
-          setVuIntensity(0);
-          setVuMood(0);
+          vuIntensityLive.set(0);
+          vuMoodLive.set(0);
         }
       }
       
@@ -1449,11 +1478,11 @@ export default function PlayPage() {
       if (!(isWorldDataRef.current && !raw)) {
         if (computedParamsDiffAboveEpsilon(prevComputedParametersRef.current, computedParamsWithLighting as Record<string, number>)) {
           prevComputedParametersRef.current = computedParamsWithLighting as Record<string, number>;
-          setComputedParameters(computedParamsWithLighting as Record<ParameterId, number>);
+          computedParametersLive.set(computedParamsWithLighting);
         }
       }
     }
-  }, [HISTORY, HIST_FPS, UI_FPS, applyInvertAndGain, isTurningPointTrigger, MIN_GAP_MS, mapParametersToFeatures]);
+  }, [HISTORY, HIST_FPS, UI_FPS, applyInvertAndGain, isTurningPointTrigger, MIN_GAP_MS, mapParametersToFeatures, getCurrentIntensityForHIG, avatarFeaturesLive, computedParametersLive, vuIntensityLive, vuMoodLive]);
 
   useEffect(() => {
     onFeaturesRef.current = onFeatures;
@@ -1523,12 +1552,12 @@ export default function PlayPage() {
         // avatar easeOutCubic
         const x = clamp01(t / 1.0);
         const ease = 1 - Math.pow(1 - x, 3);
-        setAvatarFeatures(lerpFeatures(fadeFromFeaturesRef.current, ZERO_FEATURES, ease));
+        avatarFeaturesLive.set(lerpFeatures(fadeFromFeaturesRef.current, ZERO_FEATURES, ease));
 
         if (t >= 1.0) {
           hardZeroHistories();
           prevAvatarFeaturesRef.current = ZERO_FEATURES;
-          setAvatarFeatures(ZERO_FEATURES);
+          avatarFeaturesLive.set(ZERO_FEATURES);
           decayActiveRef.current = false;
         }
       }
@@ -1592,7 +1621,7 @@ export default function PlayPage() {
 
     raf = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(raf);
-  }, [viewMode]); // Re-run when viewMode changes to update drawings
+  }, [viewMode, avatarFeaturesLive]); // Re-run when viewMode changes to update drawings
 
   // -------- UI actions (CRITICAL: update refs immediately) --------
 
@@ -1679,18 +1708,6 @@ export default function PlayPage() {
       const isCurrentlySelected = curNoRandom.includes(target);
       const next = isCurrentlySelected ? curNoRandom.filter((x) => x !== target) : [...curNoRandom, target];
       
-      // Emit deselection event if morph was removed
-      if (isCurrentlySelected && target !== LOOP_KEY && target !== RANDOM_KEY) {
-        setDeselectedMorphKeys([target]);
-        setDeselectedEventId((v) => v + 1);
-      }
-      
-      // Emit selection event if morph was added (explicit UI selection)
-      if (!isCurrentlySelected && target !== LOOP_KEY && target !== RANDOM_KEY) {
-        setSelectedMorphKeysFromEvent([target]);
-        setSelectedEventId((v) => v + 1);
-      }
-
       featureToMorphRef.current = { ...(featureToMorphRef.current ?? {}), [k]: next };
 
       // keep loopRoutes aligned if loop is on
@@ -1721,16 +1738,6 @@ export default function PlayPage() {
   };
 
   const clearFeatureTargets = (k: FeatureKey) => {
-    const cur = featureToMorph[k] ?? [];
-    // Filter out LOOP_KEY and RANDOM_KEY (they are mode keys, not morph keys)
-    const morphKeysRemoved = cur.filter((x) => x !== LOOP_KEY && x !== RANDOM_KEY);
-    
-    // Emit deselection event for all removed morph keys
-    if (morphKeysRemoved.length > 0) {
-      setDeselectedMorphKeys(morphKeysRemoved);
-      setDeselectedEventId((v) => v + 1);
-    }
-    
     setFeatureToMorph((prev) => ({ ...prev, [k]: [] }));
     featureToMorphRef.current = { ...(featureToMorphRef.current ?? {}), [k]: [] };
 
@@ -2060,10 +2067,7 @@ export default function PlayPage() {
         <div style={{ padding: 12 }}>
           <div style={{ ...glassCard, display: "flex", flexDirection: "column", boxSizing: "border-box" }}>
             <AudioController
-              demoUrl="/audio/demo1.mp3"
-              onFeatures={() => {}}
-              onInputChange={() => {}}
-              onPlayState={() => {}}
+              onFeatures={noop}
             />
           </div>
         </div>
@@ -2108,17 +2112,13 @@ export default function PlayPage() {
                 canvasStreamCapturePendingRef.current = false;
               });
           }}
-          features={avatarFeatures}
+          featuresRef={avatarFeaturesLive}
           targetHeight={1.6}
           positionOffset={[0, 0, 0]}
           enableAnimation={true}
           enableAutoRotate={false}
           featureToMorph={effectiveFeatureToMorph}
           selectedMorphKeys={selectedMorphKeys}
-          deselectedEventId={deselectedEventId}
-          deselectedMorphKeys={deselectedMorphKeys}
-          selectedEventId={selectedEventId}
-          selectedMorphKeysFromEvent={selectedMorphKeysFromEvent}
           featureGain={featureGain}
           morphIntensity={userMorphValues}
           disableDefaultRoutingWhenEmpty={true}
@@ -2129,10 +2129,7 @@ export default function PlayPage() {
           onMorphKeys={setAvailableMorphKeys}
           wigglePct={wigglePct}
           lightConfigs={lightConfigs}
-          audioFeatures={uiFeatures}
-          computedParameters={computedParameters}
-          lightingIntensity={vuIntensity}
-          lightingMood={vuMood}
+          computedParametersRef={computedParametersLive}
           outfitVisibility={outfitVisibility}
           onOutfitOptions={handleOutfitOptions}
           parameterSettings={parameterSettings}
@@ -2196,13 +2193,13 @@ export default function PlayPage() {
           >
             <VuMeter
               label="INTENSITY"
-              value={vuIntensity}
+              valueRef={vuIntensityLive}
               isIntensity={true}
               active={audioRunning}
             />
             <VuMeter
               label="MOOD"
-              value={vuMood}
+              valueRef={vuMoodLive}
               isIntensity={false}
               active={audioRunning}
             />
@@ -2457,40 +2454,16 @@ export default function PlayPage() {
                 
                 {/* Per-light rows */}
                 {Object.entries(lightConfigs).map(([lightId, config]) => {
-                  // Single source of truth: isAudioMapped derived directly from current mapping value
-                  const isAudioMapped = config?.modSource !== "Manual";
-                  
-                  // Compute slider display value: show live audio value in audio mode, manual value in manual mode
-                  // INTENSITY and MOOD are now in computedParameters (as string keys, not ParameterId)
-                  const sliderDisplayValue = isAudioMapped
-                    ? Math.round(((computedParameters as any)[config.modSource] || 0) * 100)
-                    : (config?.baseIntensity ?? 50);
-                  
                   return (
                     <div key={lightId} style={{ display: "flex", flexDirection: "column", gap: 6 }}>
                       <div style={{ display: "flex", alignItems: "center", gap: 8, marginTop: 5, marginBottom: 5 }}>
                         <div style={{ fontSize: 10, opacity: 0.85, minWidth: 60 }}>
                           {lightDisplayNames[lightId] || lightId}
                         </div>
-                        <input
-                          type="range"
-                          min={0}
-                          max={100}
-                          step={1}
-                          value={sliderDisplayValue}
-                          onChange={(e) => {
-                            // Only allow changes in Manual mode
-                            if (!isAudioMapped) {
-                              updateLightConfig(lightId, { baseIntensity: Number(e.target.value) });
-                            }
-                          }}
-                          disabled={isAudioMapped}
-                          style={{ 
-                            flex: 1, 
-                            accentColor: "var(--ui-accent)",
-                            opacity: isAudioMapped ? 0.5 : 1,
-                            cursor: isAudioMapped ? "not-allowed" : "pointer",
-                          }}
+                        <LightSlider
+                          config={config}
+                          computedParameters={computedParametersLive}
+                          onManualChange={(v) => updateLightConfig(lightId, { baseIntensity: v })}
                         />
                       <select
                         value={config.modSource}
@@ -2526,19 +2499,10 @@ export default function PlayPage() {
         <div className="uiBottomCenter">
           <div style={{ ...glassCard, display: "flex", flexDirection: "column", boxSizing: "border-box" }}>
             <AudioController
-              demoUrl="/audio/demo1.mp3"
               onFeatures={onFeatures}
               onInputChange={setAudioInputId}
-              onPlayState={(p) => {
-                isPlayingRef.current = p;
-                setAudioRunning(p);
-                if (!p) {
-                  startSmoothDecay();
-                  prevUiFeaturesRef.current = ZERO_FEATURES;
-                  setUiFeatures(ZERO_FEATURES);
-                }
-              }}
-              worldDataParameterValues={worldDataParameterValues}
+              onPlayState={handlePlayState}
+              getWorldParameterValues={getWorldParameterValues}
             />
         </div>
       </div>
@@ -2546,18 +2510,10 @@ export default function PlayPage() {
         <div className="mobilePanelArea">
           <div style={{ ...glassCard, display: activeMobileTab === "input" ? "flex" : "none", flexDirection: "column", boxSizing: "border-box", padding: 0 }}>
             <AudioController
-                demoUrl="/audio/demo1.mp3"
                 onFeatures={onFeatures}
                 onInputChange={setAudioInputId}
-                onPlayState={(p) => {
-                  isPlayingRef.current = p;
-                  setAudioRunning(p);
-                  if (!p) {
-                    startSmoothDecay();
-                    setUiFeatures(ZERO_FEATURES);
-                  }
-                }}
-                worldDataParameterValues={worldDataParameterValues}
+                onPlayState={handlePlayState}
+                getWorldParameterValues={getWorldParameterValues}
               />
           </div>
           <div className="mobileAvatarTab" style={{ display: activeMobileTab === "avatar" ? "block" : "none", padding: 0 }}>
@@ -2624,21 +2580,14 @@ export default function PlayPage() {
                 </label>
               </div>
               {Object.entries(lightConfigs).map(([lightId, config]) => {
-                const isAudioMapped = config?.modSource !== "Manual";
-                const sliderDisplayValue = isAudioMapped ? Math.round(((computedParameters as any)[config.modSource] || 0) * 100) : (config?.baseIntensity ?? 50);
                 return (
                   <div key={lightId} style={{ display: "flex", flexDirection: "column", gap: 6 }}>
                     <div style={{ display: "flex", alignItems: "center", gap: 8, marginTop: 5, marginBottom: 5 }}>
                       <div style={{ fontSize: 10, opacity: 0.85, minWidth: 60 }}>{lightDisplayNames[lightId] || lightId}</div>
-                      <input
-                        type="range"
-                        min={0}
-                        max={100}
-                        step={1}
-                        value={sliderDisplayValue}
-                        onChange={(e) => { if (!isAudioMapped) updateLightConfig(lightId, { baseIntensity: Number(e.target.value) }); }}
-                        disabled={isAudioMapped}
-                        style={{ flex: 1, accentColor: "var(--ui-accent)", opacity: isAudioMapped ? 0.5 : 1, cursor: isAudioMapped ? "not-allowed" : "pointer" }}
+                      <LightSlider
+                        config={config}
+                        computedParameters={computedParametersLive}
+                        onManualChange={(v) => updateLightConfig(lightId, { baseIntensity: v })}
                       />
                       <select
                         value={config.modSource}
@@ -2730,10 +2679,6 @@ export default function PlayPage() {
                   const settings = parameterSettings[paramId] || { sensitivity: 0.5, invert: false, HIG: false, art: false };
                   const isEnergy = paramId === "Energy";
                   
-                  // Debug: Show HIG status and intensity value (temporary)
-                  const currentIntensityForHIG = getCurrentIntensityForHIG();
-                  const higGateOpen = !settings.HIG || currentIntensityForHIG >= 0.5;
-                  
                   return (
                     <div
                       key={paramId}
@@ -2761,7 +2706,7 @@ export default function PlayPage() {
                           {label}
                           {isWorldData && (
                             <span style={{ fontFamily: "monospace", fontSize: 10, opacity: 0.75, fontWeight: 400 }}>
-                              {(avatarFeatures[featureKey] ?? 0).toFixed(2)}
+                              <LiveFeatureText live={avatarFeaturesLive} featureKey={featureKey} />
                             </span>
                           )}
                         </div>
@@ -2875,20 +2820,7 @@ export default function PlayPage() {
                       
                       {/* Debug: Show HIG status (temporary) - appears under the parameter box */}
                       {settings.HIG && (
-                        <div style={{ 
-                          fontSize: 9, 
-                          fontFamily: "monospace", 
-                          opacity: 0.6,
-                          color: higGateOpen ? "rgb(100,255,100)" : "rgb(255,100,100)",
-                          padding: "2px 4px",
-                          background: "rgba(0,0,0,0.3)",
-                          borderRadius: 4,
-                          marginTop: -4,
-                          textAlign: "right",
-                          alignSelf: "flex-end",
-                        }}>
-                          {getCurrentIntensityForHIG().toFixed(2)} {higGateOpen ? "OPEN" : "MUTED"}
-                        </div>
+                        <HigStatus intensity={vuIntensityLive} />
                       )}
                       
                       <MiniKick featureKey={featureKey} canvasMapRef={canvasMapRef} height={16} />

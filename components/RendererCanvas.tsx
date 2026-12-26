@@ -7,7 +7,8 @@ import type { GLTF } from "three/addons/loaders/GLTFLoader.js";
 import { OrbitControls } from "three/addons/controls/OrbitControls.js";
 import { EffectComposer } from "three/addons/postprocessing/EffectComposer.js";
 import { RenderPass } from "three/addons/postprocessing/RenderPass.js";
-import { UnrealBloomPass } from "three/addons/postprocessing/UnrealBloomPass.js";
+import { BypassableBloomPass } from "@/lib/render/BypassableBloomPass";
+import { pruneUnusedRig } from "@/lib/render/pruneUnusedRig";
 import { createWiggleController, type WiggleController } from "@/lib/Wiggle";
 
 // Debug logging gate: only log when explicitly enabled via localStorage
@@ -57,7 +58,7 @@ import {
   LIGHT_POSITIONS, 
   getTopLightPosition
 } from "../lib/lighting/lightingDirector";
-import { CameraPublisher, CameraSubscriber, getCameraState, applyCameraState, type CameraState } from "../lib/cameraSync";
+import { getCameraState, applyCameraState, type CameraState } from "../lib/cameraSync";
 import { RenderStatePublisher, RenderStateSubscriber } from "../lib/renderStateSync";
 import type { LightConfigs, AudioParameter } from "../lib/lightStorage";
 import type { OutfitOption } from "../lib/avatars/outfitTypes";
@@ -98,6 +99,21 @@ const FEATURE_KEY_TO_PARAMETER_ID: Partial<Record<FeatureKey, string>> = {
 
 const REST_KEY = "__REST__";
 
+// Bones the wiggle controller drives or reads (must survive rig pruning)
+const WIGGLE_BREAST_BONES: [string, string] = ["breastL", "breastR"];
+const WIGGLE_BREAST_PARENT = "ORG-spine003";
+const WIGGLE_BUTT_BONES: [string, string] = ["but_left", "but_right"];
+const WIGGLE_BUTT_PARENT = "torso";
+
+const MAX_PIXEL_RATIO = 2;
+
+const FOV_50MM = 40;
+const DEFAULT_CAMERA_PRESETS: Record<string, { pos: { x: number; y: number; z: number }; targetY: number }> = {
+  cam1: { pos: { x: 0, y: 1.25, z: 3.2 }, targetY: 0.9 },
+  cam2: { pos: { x: 0, y: 1.42, z: 1.0 }, targetY: 1.3 },
+  cam3: { pos: { x: 0, y: 1.46, z: 0.4 }, targetY: 1.46 },
+};
+
 type RendererCanvasProps = {
   modelUrl?: string; // DEPRECATED: Use selectedAvatarId instead
   selectedAvatarId?: string; // Avatar ID selected by user (triggers transition with 2s delay)
@@ -110,7 +126,11 @@ type RendererCanvasProps = {
   isCanvasOnly?: boolean; // If true, this is the canvas-only window (camera synced from editor)
   logMorphTargets?: boolean;
 
-  features?: AudioFeatures;
+  /**
+   * Live audio values, read once per rendered frame. Refs instead of props, so that
+   * audio updates never re-render the React tree.
+   */
+  featuresRef?: { readonly current: AudioFeatures };
 
   targetHeight?: number;
   positionOffset?: [number, number, number];
@@ -122,10 +142,6 @@ type RendererCanvasProps = {
 
   featureToMorph?: Partial<Record<FeatureKey, string[]>>;
   selectedMorphKeys?: string[]; // Flat list of all currently selected morph keys (for deselect detection)
-  deselectedEventId?: number; // Event ID that increments when morphs are deselected in UI
-  deselectedMorphKeys?: string[]; // Exact morph keys that were deselected (event payload)
-  selectedEventId?: number; // Event ID that increments when morphs are selected in UI
-  selectedMorphKeysFromEvent?: string[]; // Exact morph keys that were selected (event payload)
   featureGain?: Partial<Record<FeatureKey, number>>;
 
   disableDefaultRoutingWhenEmpty?: boolean;
@@ -139,10 +155,7 @@ type RendererCanvasProps = {
 
   // Per-light configuration (replaces lightingIntensity01/lightingDarkness01)
   lightConfigs?: LightConfigs;
-  audioFeatures?: AudioFeatures; // Audio features for modulation (legacy, kept for compatibility)
-  computedParameters?: Record<string, number>; // Computed UI parameters (Energy, LOW, MID, etc.) for lighting modulation
-  lightingIntensity?: number; // INTENSITY value (0..1) from computeAutoLighting, same as VU meter
-  lightingMood?: number; // MOOD value (0..1) from computeAutoLighting, same as VU meter
+  computedParametersRef?: { readonly current: Record<string, number> }; // Computed UI parameters (Energy, LOW, MID, INTENSITY, MOOD...) for lighting modulation
 
   // Outfit toggles (editor UI)
   outfitVisibility?: Record<string, boolean>;
@@ -589,21 +602,22 @@ function smoothGlow(target: number, dt: number): number {
   return Math.max(0, Math.min(1, glowSmoothed));
 }
 
-function updateEyePupilGlow(root: THREE.Object3D | null, bloomPass?: { strength: number }, dt = 1 / 60): void {
-  if (!root) {
-    const g = smoothGlow(0, dt);
-    if (bloomPass) bloomPass.strength = g <= 0.02 ? 0 : g * 1.8;
-    return;
-  }
-  const slot = getEyePupilMorphSlot(root);
-  if (!slot || !slot.mesh.morphTargetInfluences) {
+type EyeGlowTarget = {
+  slot: ReturnType<typeof getEyePupilMorphSlot>;
+  mat: ReturnType<typeof getEyeRMaterial>;
+};
+
+/** `target` is looked up once per loaded model (never per frame). */
+function updateEyePupilGlow(target: EyeGlowTarget | null, bloomPass?: { strength: number }, dt = 1 / 60): void {
+  const slot = target?.slot;
+  if (!target || !slot || !slot.mesh.morphTargetInfluences) {
     const g = smoothGlow(0, dt);
     if (bloomPass) bloomPass.strength = g <= 0.02 ? 0 : g * 1.8;
     return;
   }
   const raw = slot.mesh.morphTargetInfluences[slot.index] ?? 0;
   const v = Math.max(0, Math.min(1, raw / PUPIL_MAX));
-  const mat = getEyeRMaterial(root);
+  const mat = target.mat;
   if (!mat) {
     if (bloomPass) bloomPass.strength = 0;
     return;
@@ -639,7 +653,7 @@ export default function RendererCanvas({
   enableOrbitControls = true,
   isCanvasOnly = false,
   logMorphTargets = true,
-  features,
+  featuresRef: featuresRefFromParent,
   targetHeight = 1.6,
   positionOffset = [0, 0, 0],
   enableAnimation = true,
@@ -647,10 +661,6 @@ export default function RendererCanvas({
   morphIntensity,
   featureToMorph,
   selectedMorphKeys = [],
-  deselectedEventId = 0,
-  deselectedMorphKeys = [],
-  selectedEventId = 0,
-  selectedMorphKeys: selectedMorphKeysFromEvent = [],
   featureGain,
   disableDefaultRoutingWhenEmpty = false,
 
@@ -661,10 +671,7 @@ export default function RendererCanvas({
   restFreezeToken = 0,
 
   lightConfigs = {},
-  audioFeatures,
-  computedParameters = {},
-  lightingIntensity = 0,
-  lightingMood = 0,
+  computedParametersRef: computedParametersRefFromParent,
   outfitVisibility,
   onOutfitOptions,
   wigglePct = 50, // Default: 50% (median)
@@ -752,28 +759,22 @@ export default function RendererCanvas({
 
   const outfitNodeMapRef = useRef<Map<string, THREE.Object3D>>(new Map());
 
-const featRef = useRef<AudioFeatures>({
-  rms: 0,
-  low: 0,
-  mid: 0,
-  high: 0,
-  centroid: 0,
-  spread: 0,
-  flux: 0,
-  onset: 0,
-  onsetLow: 0,
-  onsetHigh: 0,
-  zcr: 0,
-  envelope: 0,
-});
-
-  // CRITICAL: Update featRef continuously (not just on prop change)
-  // This ensures audio features are available in both REST and animations
-  useEffect(() => {
-    if (features) {
-      featRef.current = features;
-    }
-  }, [features]);
+  // Audio features: parent-owned ref, read directly in the render loop
+  const internalFeatRef = useRef<AudioFeatures>({
+    rms: 0,
+    low: 0,
+    mid: 0,
+    high: 0,
+    centroid: 0,
+    spread: 0,
+    flux: 0,
+    onset: 0,
+    onsetLow: 0,
+    onsetHigh: 0,
+    zcr: 0,
+    envelope: 0,
+  });
+  const featRef = featuresRefFromParent ?? internalFeatRef;
 
   const posOffsetRef = useRef<[number, number, number]>([0, 0, 0]);
   posOffsetRef.current = positionOffset;
@@ -804,18 +805,9 @@ const featRef = useRef<AudioFeatures>({
   const lightConfigsRef = useRef<LightConfigs>(lightConfigs);
   lightConfigsRef.current = lightConfigs;
   
-  const audioFeaturesRef = useRef<AudioFeatures | undefined>(audioFeatures);
-  audioFeaturesRef.current = audioFeatures;
-  
-  // Store computed parameters for lighting modulation
-  const computedParametersRef = useRef<Record<string, number>>(computedParameters);
-  computedParametersRef.current = computedParameters;
-  
-  // Store INTENSITY and MOOD values (same as VU meters)
-  const lightingIntensityRef = useRef<number>(lightingIntensity);
-  lightingIntensityRef.current = lightingIntensity;
-  const lightingMoodRef = useRef<number>(lightingMood);
-  lightingMoodRef.current = lightingMood;
+  // Computed parameters for lighting modulation (parent-owned ref)
+  const internalComputedParametersRef = useRef<Record<string, number>>({});
+  const computedParametersRef = computedParametersRefFromParent ?? internalComputedParametersRef;
   
   // Smoothed per-light intensities (for lerp updates)
   const smoothedLightIntensitiesRef = useRef<Record<string, number>>({});
@@ -860,29 +852,9 @@ const featRef = useRef<AudioFeatures>({
   const featureTriggersRef = featureTriggersRefFromParent ?? internalFeatureTriggersRef;
   if (!featureTriggersRefFromParent) internalFeatureTriggersRef.current = featureTriggers;
 
-  // Store removed morphs to reset at end of tick (after all apply)
-  const removedToResetRef = useRef<Set<string>>(new Set());
-  
-  // Previous deselection event ID (for event-based deselection)
-  const prevDeselectedEventIdRef = useRef<number>(0);
-  const prevSelectedEventIdRef = useRef<number>(0);
-  
   // Previous resolved selected morph keys (for deterministic diff-based deselection)
   // This uses selectedMorphKeys prop (UI universe) filtered by morphSlots key-space
-  // to avoid alias/namespace mismatches with deselectedMorphKeys payload
   const prevSelectedResolvedRef = useRef<Set<string>>(new Set());
-  
-  // Deselection override lock: prevents ART/LOOP/RANDOM from re-writing to deselected morphs
-  // Map<morphKey, lockUntilMs> - lock expires after 200ms to allow deselection to "win"
-  const deselectedLockRef = useRef<Map<string, number>>(new Map());
-  
-  // Force-zero set: morphs that must be forced to 0 every frame (until re-selected)
-  // This is a failsafe that writes 0 directly to morphTargetInfluences after all other writes
-  const forceZeroRef = useRef<Set<string>>(new Set());
-  
-  // Killed morphs: morphs that were deselected and must never be written to again
-  // This is a kill-switch that prevents deselected morphs from being re-initialized in any apply-path
-  const killedMorphsRef = useRef<Set<string>>(new Set());
 
   // Renderer ref for tone mapping/exposure updates
   const rendererRef = useRef<THREE.WebGLRenderer | null>(null);
@@ -939,10 +911,6 @@ const featRef = useRef<AudioFeatures>({
 
   const lastModeRef = useRef<string>("");
   const restAppliedRef = useRef(false);
-  // Dirty flag: tracks if REST mode needs to recalculate/apply morphs
-  const restDirtyRef = useRef(true); // Start dirty to ensure initial apply
-  const prevUserMorphsRef = useRef<Record<string, number>>({});
-  const prevFeatRef = useRef<AudioFeatures>({ rms: 0, low: 0, mid: 0, high: 0, centroid: 0, spread: 0, flux: 0, onset: 0, onsetLow: 0, onsetHigh: 0, zcr: 0, envelope: 0 });
 
   // Track current model URL (what's actually rendered)
   const currentModelUrlRef = useRef<string | undefined>(undefined);
@@ -1068,8 +1036,10 @@ const featRef = useRef<AudioFeatures>({
     const camera = new THREE.PerspectiveCamera(28, w0 / Math.max(1, h0), 0.1, 200);
     camera.position.set(0, 1.4, 2.8);
 
-    const renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: "high-performance" });
-    renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+    // antialias is off on purpose: the scene is rendered into the composer's targets, and only
+    // full-screen quads reach the default framebuffer, so MSAA there costs memory without effect.
+    const renderer = new THREE.WebGLRenderer({ antialias: false, powerPreference: "high-performance" });
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio, MAX_PIXEL_RATIO));
     renderer.setSize(w0, h0);
     renderer.outputColorSpace = THREE.SRGBColorSpace;
     renderer.toneMapping = THREE.ACESFilmicToneMapping;
@@ -1081,31 +1051,41 @@ const featRef = useRef<AudioFeatures>({
 
     const composer = new EffectComposer(renderer);
     composer.addPass(new RenderPass(scene, camera));
-    const bloomPass = new UnrealBloomPass(new THREE.Vector2(w0, h0), 2.5, 0.6, 0.2);
+    const bloomPass = new BypassableBloomPass(new THREE.Vector2(w0, h0), 2.5, 0.6, 0.2);
     composer.addPass(bloomPass);
 
     mount.appendChild(renderer.domElement);
-    
+
     // Notify parent that renderer is ready (for PerfHud)
     if (onRendererReady) {
       onRendererReady(renderer, renderer.domElement);
     }
-    
 
-    // one more resize after layout settles
-    requestAnimationFrame(() => {
+    // Resize renderer + composer. Skips when nothing changed: every setSize reallocates
+    // all full-screen render targets and clears the canvas.
+    let appliedW = w0;
+    let appliedH = h0;
+    const applySize = (reason: string) => {
       const w = streamOutputSize ? streamOutputSize[0] : mount.clientWidth;
       const h = streamOutputSize ? streamOutputSize[1] : mount.clientHeight;
+      const pixelRatio = Math.min(window.devicePixelRatio, MAX_PIXEL_RATIO);
+      const ratioChanged = pixelRatio !== renderer.getPixelRatio();
+      if (w === appliedW && h === appliedH && !ratioChanged) return;
+      appliedW = w;
+      appliedH = h;
+      if (ratioChanged) {
+        renderer.setPixelRatio(pixelRatio);
+        composer.setPixelRatio(pixelRatio);
+      }
       renderer.setSize(w, h);
-      renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
       composer.setSize(w, h);
-      composer.setPixelRatio(renderer.getPixelRatio());
-      bloomPass.resolution.set(w, h);
       camera.aspect = w / Math.max(1, h);
       camera.updateProjectionMatrix();
-      if (DEV_LOGS) console.log("[RendererCanvas] post-raf resize", w, h);
-      setDbg((d) => ({ ...d, w, h, last: `post-raf resize ${w}x${h}` }));
-    });
+      setDbg((d) => ({ ...d, w, h, last: `${reason} ${w}x${h}` }));
+    };
+
+    // one more resize after layout settles
+    const settleRafId = requestAnimationFrame(() => applySize("post-raf resize"));
 
     // 4-light rig: key, fill, rim, top (no shadows)
     // All positions from lightingDirector.ts
@@ -1266,27 +1246,10 @@ const featRef = useRef<AudioFeatures>({
     
     // Helper: Map audio parameter to computed parameter value (0..1)
     // Uses computed UI parameters (same values shown in UI) for accurate modulation
-    // INTENSITY and MOOD are now included in computedParams, but we also check refs as fallback
+    // INTENSITY and MOOD are included in computedParams (set by the page)
     const getAudioModValue = (param: AudioParameter, computedParams: Record<string, number>): number => {
       if (param === "Manual") return 1.0;
-      
-      // INTENSITY and MOOD: prefer computedParams (from page.tsx), fallback to refs
-      if (param === "INTENSITY") {
-        const value = computedParams["INTENSITY"];
-        if (value !== undefined) {
-          return clamp01(value);
-        }
-        // Fallback to ref (for backwards compatibility)
-        return clamp01(lightingIntensityRef.current);
-      }
-      if (param === "MOOD") {
-        const value = computedParams["MOOD"];
-        if (value !== undefined) {
-          return clamp01(value);
-        }
-        // Fallback to ref (for backwards compatibility)
-        return clamp01(lightingMoodRef.current);
-      }
+      if (param === "INTENSITY" || param === "MOOD") return clamp01(computedParams[param] ?? 0);
       
       // Map UI parameter name to computed parameter value
       const value = computedParams[param];
@@ -1375,7 +1338,8 @@ const featRef = useRef<AudioFeatures>({
     };
     const artMem = new Map<string, ArtMem>();
     
-    // Health check tracking: track when morphs were last written to/touched (DEV only)
+    // Health check tracking: when morphs were last written to/touched.
+    // Only filled when debug logging is on (DEV_LOGS).
     const lastWriteAt = new Map<string, number>(); // Map<morphKey, timestamp>
     const lastTouchAt = new Map<string, number>(); // Map<morphKey, timestamp>
 
@@ -1393,6 +1357,13 @@ const featRef = useRef<AudioFeatures>({
     // Cache meshes with emissive materials to avoid scene.traverse every frame when lights off/on
     type EmissiveEntry = { mesh: THREE.Mesh; mats: Array<{ mat: THREE.MeshStandardMaterial | THREE.MeshPhysicalMaterial; original: number }> };
     let emissiveMeshesCache: EmissiveEntry[] = [];
+    // Per-model lookups, resolved once at load instead of walking the scene every frame
+    let wireOverlays: THREE.Object3D[] = [];
+    let eyeGlowTarget: EyeGlowTarget | null = null;
+    const resolvedKeyCache = new Map<string, string[]>();
+    const cameraForward = new THREE.Vector3();
+    // Stops an ongoing download/retry when this effect is torn down
+    let cancelLoad: (() => void) | null = null;
 
     const actions = new Map<string, THREE.AnimationAction>();
     let initialRestSnap: Map<THREE.Bone, BoneSnapshot> | null = null;
@@ -1408,11 +1379,8 @@ const featRef = useRef<AudioFeatures>({
     // - Seig spring with high damping for drag
     // - Wiggle OFF = 100% original animation (no bone writing)
     // ============================================================================
-    let wiggleAutoDisabled = false;
-
     lastModeRef.current = "";
     restAppliedRef.current = false;
-    restDirtyRef.current = true; // Start dirty
 
     const disposeObject = (root: THREE.Object3D) => {
       root.traverse((obj) => {
@@ -1429,13 +1397,13 @@ const featRef = useRef<AudioFeatures>({
           const materials = Array.isArray(mat) ? mat : (mat ? [mat] : []);
           for (const m of materials) {
             if (!m) continue;
-            // Dispose all textures in material
-            const textureProps = ['map', 'normalMap', 'roughnessMap', 'metalnessMap', 'aoMap', 'emissiveMap', 'bumpMap', 'displacementMap', 'alphaMap', 'envMap'];
-            for (const prop of textureProps) {
-              const texture = (m as any)[prop];
-              if (texture && texture.isTexture) {
-                texture.dispose();
-              }
+            // Dispose every texture on the material, and close decoded image bitmaps
+            // (they hold large amounts of memory outside the JS heap)
+            for (const texture of Object.values(m)) {
+              if (!(texture instanceof THREE.Texture)) continue;
+              texture.dispose();
+              const image = texture.source?.data as { close?: () => void } | null | undefined;
+              if (typeof image?.close === "function") image.close();
             }
             // Dispose material
             m.dispose();
@@ -1510,29 +1478,21 @@ const featRef = useRef<AudioFeatures>({
         morphSmooth.set(morphKey, 0);
       }
       
-          // Debug: Log morph reset for tits/butt specifically
-          if (process.env.NODE_ENV !== 'production') {
-            const titsSlots = morphSlots.get('tits');
-            const buttSlots = morphSlots.get('butt');
-            if (DEV_LOGS) {
-              if (titsSlots && titsSlots.length > 0) {
-                const titsValue = titsSlots[0].mesh.morphTargetInfluences?.[titsSlots[0].index] || 0;
-                console.log('[REST] ONE-SHOT reset morphs - tits:', titsValue, '(should be 0)');
-              }
-              if (buttSlots && buttSlots.length > 0) {
-                const buttValue = buttSlots[0].mesh.morphTargetInfluences?.[buttSlots[0].index] || 0;
-                console.log('[REST] ONE-SHOT reset morphs - butt:', buttValue, '(should be 0)');
-              }
-              console.log('[REST] Morph reset complete. After this, UI sliders and audio will apply normally.');
-            }
-          }
-      
       restAppliedRef.current = true;
     };
 
     // Resolver: maps UI key to resolved slot keys (keys that actually exist in morphSlots)
-    // This handles case-insensitive matching and ensures we work in the correct key-space
+    // This handles case-insensitive matching and ensures we work in the correct key-space.
+    // Cached per model: called many times per frame with the same few keys.
     const resolveMorphKeys = (uiKey: string): string[] => {
+      let keys = resolvedKeyCache.get(uiKey);
+      if (!keys) {
+        keys = computeResolvedMorphKeys(uiKey);
+        resolvedKeyCache.set(uiKey, keys);
+      }
+      return keys;
+    };
+    const computeResolvedMorphKeys = (uiKey: string): string[] => {
       if (!uiKey) return [];
       const profile = currentProfileRef.current;
 
@@ -1616,6 +1576,14 @@ const featRef = useRef<AudioFeatures>({
       const MAX_RETRIES = 8; // large model (100MB+) over slow connections needs many chances, not a quick giveup
       const RETRY_DELAY_MS = 2000;
       let fetchAbortController: { abort: () => void } | null = null;
+      let retryTimeoutId: ReturnType<typeof setTimeout> | null = null;
+
+      cancelLoad = () => {
+        // Bumping the id makes every pending callback of this load a no-op
+        if (loadIdRef.current === thisLoadId) loadIdRef.current++;
+        if (retryTimeoutId !== null) clearTimeout(retryTimeoutId);
+        fetchAbortController?.abort();
+      };
 
       const doHandleError = (err: unknown) => {
         if (loadIdRef.current !== thisLoadId) return;
@@ -1623,7 +1591,7 @@ const featRef = useRef<AudioFeatures>({
           retryCount++;
           console.warn(`[RendererCanvas] ⚠️ Load failed, retry ${retryCount}/${MAX_RETRIES} in ${RETRY_DELAY_MS}ms`);
           setDbg((d) => ({ ...d, last: `retry ${retryCount}/${MAX_RETRIES}...` }));
-          setTimeout(() => loadWithRetry(urlToLoad), RETRY_DELAY_MS);
+          retryTimeoutId = setTimeout(() => loadWithRetry(urlToLoad), RETRY_DELAY_MS);
           return;
         }
         console.error("[RendererCanvas] ❌ Failed to load model after retries:", err);
@@ -1668,7 +1636,9 @@ const featRef = useRef<AudioFeatures>({
           // binary and barely compresses further, so this stays visually accurate.
           let knownTotal = 0;
           try {
-            const sizeResp = await fetch(`/api/models/size?url=${encodeURIComponent(url)}`);
+            const sizeResp = await fetch(`/api/models/size?url=${encodeURIComponent(url)}`, {
+              signal: AbortSignal.timeout(6000), // only for the progress bar: must never block the download
+            });
             const sizeJson = (await sizeResp.json()) as { size: number | null };
             if (sizeJson.size && sizeJson.size > 0) knownTotal = sizeJson.size;
           } catch {
@@ -1714,21 +1684,16 @@ const featRef = useRef<AudioFeatures>({
           // Parse GLB — data already in memory, no progress callback needed
           loader.parse(buffer, "",
           (gltf: GLTF) => {
-            console.log("[RendererCanvas] ✅ glb loaded:", urlToLoad);
-          setDbg((d) => ({ ...d, phase: "LOADED", err: "", last: "gltf loaded ✅" }));
-
-          // Stale-load guard: only apply this result if this load is still the current one
-          if (currentModelUrlRef.current !== urlToLoad) {
+          // Stale-load guard: only apply this result if this load is still the current one.
+          // The scene was parsed for this load alone, so it is safe to free it.
+          if (currentModelUrlRef.current !== urlToLoad || loadIdRef.current !== thisLoadId) {
             disposeObject(gltf.scene);
-            if (DEV_LOGS) console.log("[RendererCanvas] Discarded stale load (url changed):", urlToLoad, "current:", currentModelUrlRef.current);
+            if (DEV_LOGS) console.log("[RendererCanvas] Discarded stale load:", urlToLoad);
             return;
           }
-          // Race guard: another load started (e.g. StrictMode double-invoke). Ignore this result without disposing –
-          // gltf.scene may be cached and shared; disposing would corrupt a pending load.
-          if (loadIdRef.current !== thisLoadId) {
-            if (DEV_LOGS) console.log("[RendererCanvas] Discarded stale load (newer loadId):", urlToLoad, "thisLoadId:", thisLoadId, "current:", loadIdRef.current);
-            return;
-          }
+
+          console.log("[RendererCanvas] ✅ glb loaded:", urlToLoad);
+          setDbg((d) => ({ ...d, phase: "LOADED", err: "", last: "gltf loaded ✅" }));
 
           const resolvedAvatarId =
             selectedAvatarId || AVATAR_REGISTRY.find((a) => a.modelUrl === urlToLoad)?.id || "unknown";
@@ -1749,6 +1714,8 @@ const featRef = useRef<AudioFeatures>({
 
           morphSlots.clear();
           morphSmooth.clear();
+          resolvedKeyCache.clear();
+          wireOverlays = [];
           actions.clear();
           activeAction = null;
 
@@ -1952,7 +1919,10 @@ const featRef = useRef<AudioFeatures>({
             overlay.visible = !!wireframeEnabledRef.current;
             child.add(overlay);
             child.userData.wireOverlay = overlay;
+            wireOverlays.push(overlay);
           });
+
+          eyeGlowTarget = { slot: getEyePupilMorphSlot(gltfRoot), mat: getEyeRMaterial(gltfRoot) };
 
           // Discover outfit options from the loaded avatar
           try {
@@ -2048,6 +2018,16 @@ const featRef = useRef<AudioFeatures>({
           // Offset avatar forward (+Z) so rotation center appears 1.5% further back (-Z)
           gltfRoot.position.z = targetHeight * 0.015;
 
+          // Drop control-rig nodes that affect nothing visible, and their animation tracks.
+          // Must run after outfit discovery (ids use sibling positions) and before the rest snapshot.
+          const pruned = pruneUnusedRig(gltfRoot, gltf.animations ?? [], [
+            ...WIGGLE_BREAST_BONES,
+            WIGGLE_BREAST_PARENT,
+            ...WIGGLE_BUTT_BONES,
+            WIGGLE_BUTT_PARENT,
+          ]);
+          if (DEV_LOGS) console.log("[RendererCanvas] Pruned rig:", pruned);
+
           initialRestSnap = snapshotBones(gltfRoot);
           frozenRestSnap = null;
           lastFreezeToken = restFreezeRef.current;
@@ -2086,181 +2066,21 @@ const featRef = useRef<AudioFeatures>({
             onAnimationsRef.current?.([]);
           }
 
-          // ============================================================================
-          // WIGGLE TRUTH TEST: Find body mesh and verify breastL/R actually deform it
-          // ============================================================================
-          
-          // Step 1: Find the BEST body SkinnedMesh (not just first)
-          const bodyMeshCandidates: Array<{
-            mesh: THREE.SkinnedMesh;
-            name: string;
-            vertexCount: number;
-            score: number;
-          }> = [];
-          
+          // Pick the body mesh (its skeleton drives wiggle): prefer body/torso names, then most vertices
+          let bodySkeleton: THREE.Skeleton | null = null;
+          let bestBodyScore = -1;
           gltfRoot.traverse((obj) => {
-            if ((obj as any).isSkinnedMesh) {
-              const skinnedMesh = obj as THREE.SkinnedMesh;
-              const meshName = skinnedMesh.name?.toLowerCase() || "";
-              const geometry = skinnedMesh.geometry;
-              const vertexCount = geometry.attributes.position?.count || 0;
-              
-              // Score: prefer meshes with "body", "torso", "cc_base_body" in name, or largest vertex count
-              let score = vertexCount;
-              if (meshName.includes("body") || meshName.includes("torso") || meshName.includes("cc_base")) {
-                score += 1000000; // Boost body meshes
-              }
-              
-              bodyMeshCandidates.push({
-                mesh: skinnedMesh,
-                name: skinnedMesh.name || "unnamed",
-                vertexCount,
-                score,
-              });
+            if (!(obj as any).isSkinnedMesh || obj.userData?.__isWireOverlay) return;
+            const skinnedMesh = obj as THREE.SkinnedMesh;
+            const meshName = skinnedMesh.name?.toLowerCase() || "";
+            let score = skinnedMesh.geometry.attributes.position?.count || 0;
+            if (meshName.includes("body") || meshName.includes("torso") || meshName.includes("cc_base")) score += 1000000;
+            if (score > bestBodyScore) {
+              bestBodyScore = score;
+              bodySkeleton = skinnedMesh.skeleton;
             }
           });
-          
-          // Sort by score (highest first)
-          bodyMeshCandidates.sort((a, b) => b.score - a.score);
-          
-          const chosenBodyMesh = bodyMeshCandidates.length > 0 ? bodyMeshCandidates[0].mesh : null;
-          const skeleton = chosenBodyMesh?.skeleton || null;
-          
-          console.log("[Wiggle Truth Test] Body mesh selection:", {
-            totalSkinnedMeshes: bodyMeshCandidates.length,
-            chosenMesh: chosenBodyMesh ? {
-              name: chosenBodyMesh.name,
-              vertexCount: chosenBodyMesh.geometry.attributes.position?.count || 0,
-              skeletonBonesCount: skeleton?.bones.length || 0,
-            } : null,
-            topCandidates: bodyMeshCandidates.slice(0, 5).map(c => ({
-              name: c.name,
-              vertexCount: c.vertexCount,
-              score: c.score,
-            })),
-          });
-          
-          // Step 2: Find breastL/R from chosen body mesh skeleton
-          let breastL: THREE.Bone | null = null;
-          let breastR: THREE.Bone | null = null;
-          
-          if (skeleton && chosenBodyMesh) {
-            breastL = skeleton.getBoneByName("breastL") || null;
-            breastR = skeleton.getBoneByName("breastR") || null;
-            
-            if (breastL && breastR) {
-              console.log("[Wiggle Truth Test] ✅ Found bones from body mesh skeleton:", {
-                chosenMeshName: chosenBodyMesh.name,
-                boneL: { name: breastL.name, uuid: breastL.uuid.substring(0, 12), parent: breastL.parent?.name || "none" },
-                boneR: { name: breastR.name, uuid: breastR.uuid.substring(0, 12), parent: breastR.parent?.name || "none" },
-                skeletonBonesCount: skeleton.bones.length,
-                boneLInSkeleton: skeleton.bones.includes(breastL),
-                boneRInSkeleton: skeleton.bones.includes(breastR),
-              });
-              
-              // Step 3: Direct deform test (temporary 5cm offset to verify bone affects mesh)
-              if (process.env.NODE_ENV !== 'production') {
-                const testOffset = 0.05; // 5 cm
-                const originalPosL = breastL.position.clone();
-                breastL.position.x += testOffset;
-                breastL.updateMatrixWorld(true);
-                chosenBodyMesh.skeleton.update();
-                
-                console.log("[Wiggle Truth Test] Applied test offset:", {
-                  originalPosL: originalPosL.toArray(),
-                  testPosL: breastL.position.toArray(),
-                  offset: testOffset,
-                  instruction: "VISUALLY CHECK: Does left breast move 5cm to the right?",
-                });
-                
-                // Reset after 1 frame (will be reset in next animate loop)
-                setTimeout(() => {
-                  if (breastL) {
-                    breastL.position.copy(originalPosL);
-                    console.log("[Wiggle Truth Test] Test offset reset");
-                  }
-                }, 100);
-              }
-              
-              // Step 4: Vertex weight audit (find which bones actually affect breast vertices)
-              if (process.env.NODE_ENV !== 'production') {
-                const geometry = chosenBodyMesh.geometry;
-                const skinIndex = geometry.attributes.skinIndex;
-                const skinWeight = geometry.attributes.skinWeight;
-                const position = geometry.attributes.position;
-                
-                if (skinIndex && skinWeight && position) {
-                  // Find breast region vertices (approximate: vertices with Y > threshold, X near center)
-                  const vertexCount = position.count;
-                  const breastRegionVertices: number[] = [];
-                  
-                  // Sample approach: find vertices in upper torso region
-                  // (In practice, you'd use a more sophisticated method, but this is a quick test)
-                  for (let i = 0; i < Math.min(vertexCount, 10000); i++) {
-                    const idx = i * 3;
-                    const y = position.array[idx + 1];
-                    const x = Math.abs(position.array[idx]);
-                    // Approximate breast region: Y between 0.5-1.5, X between -0.3-0.3
-                    if (y > 0.5 && y < 1.5 && x < 0.3) {
-                      breastRegionVertices.push(i);
-                    }
-                  }
-                  
-                  // Count bone influences in breast region
-                  const boneInfluences = new Map<number, number>(); // boneIndex -> total weight
-                  
-                  for (const vertIdx of breastRegionVertices.slice(0, 1000)) { // Sample up to 1000 vertices
-                    const skinIdx = vertIdx * 4;
-                    for (let j = 0; j < 4; j++) {
-                      const boneIdx = skinIndex.array[skinIdx + j];
-                      const weight = skinWeight.array[skinIdx + j];
-                      if (weight > 0.001) {
-                        boneInfluences.set(boneIdx, (boneInfluences.get(boneIdx) || 0) + weight);
-                      }
-                    }
-                  }
-                  
-                  // Find breastL/R bone indices
-                  const breastLIndex = skeleton.bones.indexOf(breastL);
-                  const breastRIndex = skeleton.bones.indexOf(breastR);
-                  
-                  // Rank top 10 bones by influence
-                  const topBones = Array.from(boneInfluences.entries())
-                    .map(([boneIdx, totalWeight]) => ({
-                      boneIdx,
-                      boneName: skeleton.bones[boneIdx]?.name || "unknown",
-                      totalWeight,
-                      isBreastL: boneIdx === breastLIndex,
-                      isBreastR: boneIdx === breastRIndex,
-                    }))
-                    .sort((a, b) => b.totalWeight - a.totalWeight)
-                    .slice(0, 10);
-                  
-                  console.log("[Wiggle Truth Test] Vertex weight audit (breast region):", {
-                    breastRegionVertexCount: breastRegionVertices.length,
-                    sampledVertices: Math.min(breastRegionVertices.length, 1000),
-                    breastLIndex,
-                    breastRIndex,
-                    top10Bones: topBones,
-                    breastLInTop10: topBones.some(b => b.isBreastL),
-                    breastRInTop10: topBones.some(b => b.isBreastR),
-                    breastLWeight: boneInfluences.get(breastLIndex) || 0,
-                    breastRWeight: boneInfluences.get(breastRIndex) || 0,
-                  });
-                }
-              }
-            } else {
-              console.warn("[Wiggle Truth Test] ⚠️ Bones not found in body mesh skeleton:", {
-                chosenMeshName: chosenBodyMesh.name,
-                breastL: breastL ? "found" : "NOT FOUND",
-                breastR: breastR ? "found" : "NOT FOUND",
-                skeletonBonesCount: skeleton.bones.length,
-                sampleBoneNames: skeleton.bones.slice(0, 20).map((b: THREE.Bone) => b.name),
-              });
-            }
-          } else {
-            console.warn("[Wiggle Truth Test] ⚠️ No body mesh or skeleton found");
-          }
+          const skeleton = bodySkeleton as THREE.Skeleton | null;
           
           // Initialize wiggle controller with skeleton
           // Uses breastL/R directly (no jiggle-child bones required)
@@ -2278,10 +2098,10 @@ const featRef = useRef<AudioFeatures>({
               if (wiggleControllerRef.current) {
                 wiggleControllerRef.current.attach({
                   skeleton,
-                  boneNames: ["breastL", "breastR"],
-                  parentName: "ORG-spine003",
-                  buttBoneNames: ["but_left", "but_right"],
-                  buttParentName: "torso",
+                  boneNames: WIGGLE_BREAST_BONES,
+                  parentName: WIGGLE_BREAST_PARENT,
+                  buttBoneNames: WIGGLE_BUTT_BONES,
+                  buttParentName: WIGGLE_BUTT_PARENT,
                 });
                 
                 // Set initial wiggle strength (use ref value, not hardcoded)
@@ -2312,7 +2132,6 @@ const featRef = useRef<AudioFeatures>({
 
           lastModeRef.current = "";
           restAppliedRef.current = false;
-          restDirtyRef.current = true; // Mark dirty when model loads
 
           // Notify parent that avatar swap is complete
           if (onAvatarSwapCompleteRef.current && resolvedAvatarId && resolvedAvatarId !== "unknown") {
@@ -2408,9 +2227,30 @@ const featRef = useRef<AudioFeatures>({
 
     const doMainRender = () => {
       composer.render();
+      lastPolygonCount = renderer.info.render.triangles || 0;
+      renderer.info.reset();
+      onAfterRenderRef.current?.();
+    };
+
+    // Used when the full update pipeline did not render this frame (model not loaded, or an error)
+    const resetSelectedSet = new Set<string>();
+    const resetUserKeys = new Set<string>();
+    const renderFallback = (dt: number) => {
+      resetSelectedSet.clear();
+      resetUserKeys.clear();
+      for (const k of Object.keys(userMorphsRef.current ?? {})) resetUserKeys.add(k);
+      for (const uiKey of selectedMorphKeysRef.current ?? []) {
+        if (resetUserKeys.has(uiKey)) continue;
+        for (const resolvedKey of resolveMorphKeys(uiKey)) resetSelectedSet.add(resolvedKey);
+      }
+      // FAIL-OPEN: Only apply reset if Selected Gate is enabled
+      if (resetSelectedSet.size > 0) applyUnselectedMorphReset(resetSelectedSet, resetUserKeys);
+      updateEyePupilGlow(eyeGlowTarget, bloomPass, dt);
+      doMainRender();
     };
 
     const animate = () => {
+      let rendered = false; // exactly one render per frame
       try {
       // When stream or fullscreen canvas-only view: use setInterval so we're not throttled when window loses focus or is occluded
       if (shouldUseInterval() && !intervalFallbackActive) {
@@ -2422,12 +2262,13 @@ const featRef = useRef<AudioFeatures>({
         }
       }
       if (intervalFallbackActive && !shouldUseInterval()) {
+        // The end of this function schedules the next rAF. Do not start a loop here as well:
+        // that left two loops running, each rendering every frame.
         intervalFallbackActive = false;
         if (intervalId) { clearInterval(intervalId); intervalId = 0; }
         if (process.env.NODE_ENV !== "production") {
           console.log("[main] scheduler = raf, hidden=" + document.hidden + ", focus=" + document.hasFocus());
         }
-        startRafLoop();
       }
 
       const dt = clock.getDelta();
@@ -2444,16 +2285,8 @@ const featRef = useRef<AudioFeatures>({
           const clamped = Math.max(0, Math.min(0.8, next));
           wireframeOpacityRef.current = clamped;
           wireMat.opacity = clamped;
-          const root = gltfRootForBoneLookupRef.current;
-          if (root) {
-            root.traverse((obj) => {
-              const anyObj = obj as any;
-              if (!anyObj.isMesh && !anyObj.isSkinnedMesh) return;
-              const wireOverlay = (obj as THREE.Mesh).userData?.wireOverlay as THREE.Mesh | undefined;
-              if (!wireOverlay) return;
-              wireOverlay.visible = clamped > 0.001;
-            });
-          }
+          const wireVisible = clamped > 0.001;
+          for (const overlay of wireOverlays) overlay.visible = wireVisible;
         }
         
         // FPS/dt logging and stats update
@@ -2500,7 +2333,6 @@ const featRef = useRef<AudioFeatures>({
           lastFreezeToken = restFreezeRef.current;
           frozenRestSnap = snapshotBones(gltfRoot);
           restAppliedRef.current = false;
-          restDirtyRef.current = true; // Mark dirty when freeze token changes
         }
 
         // Use current animation
@@ -2511,7 +2343,6 @@ const featRef = useRef<AudioFeatures>({
         if (mode !== wasMode) {
           // Reset one-shot flag when mode changes (allows REST reset when entering REST again)
           restAppliedRef.current = false;
-          restDirtyRef.current = true; // Mark dirty when mode changes
           lastModeRef.current = mode;
           
           // Debug: Log mode transition (only if DEV_LOGS enabled)
@@ -2568,7 +2399,7 @@ const featRef = useRef<AudioFeatures>({
           // ============================================================================
           // ANIMATE LOOP: Simple and correct
           // ============================================================================
-          // Order: clamp dt -> mixer.update -> updateMatrixWorld -> skeleton.update -> wiggle.update -> render
+          // Order: clamp dt -> mixer.update -> updateMatrixWorld -> wiggle.update -> render
           // NOTE: This runs for BOTH REST and animations
           
           // Clamp dt (min 1e-4, max 1/30)
@@ -2584,77 +2415,16 @@ const featRef = useRef<AudioFeatures>({
           // CRITICAL: updateMatrixWorld MUST run even in REST mode
           gltfRoot.updateMatrixWorld(true);
           
-          // CRITICAL: skeleton.update() MUST run even in REST mode
-          // Find first skinned mesh and update its skeleton
-          let skeletonUpdated = false;
-          gltfRoot.traverse((obj) => {
-            if (!skeletonUpdated && (obj as any).isSkinnedMesh) {
-              const skinnedMesh = obj as THREE.SkinnedMesh;
-              if (skinnedMesh.skeleton) {
-                skinnedMesh.skeleton.update();
-                skeletonUpdated = true;
-              }
-            }
-          });
-          
-          
+          // Skeletons are uploaded by the renderer itself (once per frame, after wiggle has moved the bones)
+
           // Update wiggle (always enabled, strength controlled by wigglePct slider)
           if (wiggleControllerRef.current) {
             try {
               // Determine mode for wiggle
-              const wiggleMode = (!activeAction || selectedAnimation === "REST" || !animOnRef.current) ? "REST" : "ANIM";
-              
+              const wiggleMode = (!activeAction || !animOnRef.current) ? "REST" : "ANIM";
+
               // Update wiggle (baseline-relative spring)
               wiggleControllerRef.current.update(clampedDt, { mode: wiggleMode });
-              
-              // Debug: Verify bone position before/after wiggle (every ~120 frames)
-              if (process.env.NODE_ENV !== 'production') {
-                if (!(window as any).__wiggleDebugFrameCount) {
-                  (window as any).__wiggleDebugFrameCount = 0;
-                }
-                (window as any).__wiggleDebugFrameCount++;
-                
-                if ((window as any).__wiggleDebugFrameCount % 120 === 0) {
-                  // Find breast bones from skeleton
-                  let debugBreastL: THREE.Bone | null = null;
-                  let debugBreastR: THREE.Bone | null = null;
-                  gltfRoot.traverse((obj) => {
-                    if ((obj as any).isSkinnedMesh) {
-                      const skel = (obj as THREE.SkinnedMesh).skeleton;
-                      if (skel) {
-                        if (!debugBreastL) debugBreastL = skel.getBoneByName("breastL") || null;
-                        if (!debugBreastR) debugBreastR = skel.getBoneByName("breastR") || null;
-                      }
-                    }
-                  });
-                  
-                  if (debugBreastL && debugBreastR) {
-                    // Read bone position AFTER wiggle.update() (same frame, right before render)
-                    const boneL = debugBreastL as THREE.Bone;
-                    const boneR = debugBreastR as THREE.Bone;
-                    if (DEV_LOGS) {
-                      const bonePosAfterWiggleL = boneL.position.clone();
-                      const bonePosAfterWiggleR = boneR.position.clone();
-                      
-                      console.log('[Wiggle Proof] Bone position after wiggle.update() (every 120 frames):', {
-                        dt: clampedDt,
-                        estimatedFPS: 1.0 / clampedDt,
-                        boneL: {
-                          name: boneL.name,
-                          position: bonePosAfterWiggleL.toArray(),
-                          parent: boneL.parent?.name || 'none',
-                        },
-                        boneR: {
-                          name: boneR.name,
-                          position: bonePosAfterWiggleR.toArray(),
-                          parent: boneR.parent?.name || 'none',
-                        },
-                        wigglePct,
-                      });
-                    }
-                  }
-                }
-              }
             } catch (error) {
               // Never let wiggle crash the render loop
               if (process.env.NODE_ENV !== 'production') {
@@ -2769,134 +2539,27 @@ const featRef = useRef<AudioFeatures>({
           // morphSlots/artMem key-space, so we diff selectedMorphKeys (UI universe) instead
           // ============================================================================
           
-          // Diff: find morphs that were removed (in prev but not in current)
-          const removedResolved = new Set<string>();
-          for (const mk of prevSelectedResolvedRef.current) {
-            if (!selectedResolvedSet.has(mk)) {
-              removedResolved.add(mk);
+          // CRITICAL: Deselect is diff-based (in prev but not in current), so it works even when
+          // no UI event reached us. Reset removed morphs immediately.
+          const prevSelectedResolved = prevSelectedResolvedRef.current;
+          for (const mk of prevSelectedResolved) {
+            if (selectedResolvedSet.has(mk) || !morphSlots.has(mk)) continue;
+
+            // Delete all ART state (peak, polarity, etc.) and smoothing so nothing holds the value
+            artMem.delete(mk);
+            morphSmooth.delete(mk);
+
+            // Hard reset via morphSlots (ground truth)
+            for (const slot of morphSlots.get(mk) ?? []) {
+              if (slot.mesh.morphTargetInfluences) slot.mesh.morphTargetInfluences[slot.index] = 0;
             }
+            setMorphByKey(mk, 0);
           }
+
+          // CRITICAL: Remember this frame's set AFTER processing (reuses the same Set object)
+          prevSelectedResolved.clear();
+          for (const mk of selectedResolvedSet) prevSelectedResolved.add(mk);
           
-          // CRITICAL: Deselect is now deterministic and NOT gated on deselectedEventId
-          // This ensures deselection works even if event ID is not updated correctly (e.g., in ART mode)
-          // Process deselection immediately whenever removedResolved.size > 0 (diff-based detection)
-          if (removedResolved.size > 0) {
-            // Process deselection: reset morph keys from diff (morphSlots key-space)
-            for (const mk of removedResolved) {
-              // Double-check: should already be filtered, but be safe
-              if (!morphSlots.has(mk)) continue;
-              
-              // CRITICAL: Hard-kill ART for deselected morph
-              // Delete all ART state (isArtTarget, peak, polarity, etc.) to prevent ART from holding value
-              artMem.delete(mk);
-              
-              // Remove from smoothing state immediately
-              morphSmooth.delete(mk);
-              
-              // Hard reset via morphSlots (ground truth) - reset immediately
-              const slots = morphSlots.get(mk);
-              if (slots) {
-                for (const slot of slots) {
-                  if (slot.mesh.morphTargetInfluences) {
-                    slot.mesh.morphTargetInfluences[slot.index] = 0;
-                  }
-                }
-              }
-              setMorphByKey(mk, 0);
-            }
-            
-            // If morphs were removed, force apply (mark dirty) to ensure reset happens this frame
-            if (removedResolved.size > 0) {
-              restDirtyRef.current = true;
-            }
-          }
-          
-          // CRITICAL: Update resolved selected set for next frame AFTER processing
-          // This ensures diff works correctly and prevents re-processing the same removals
-          prevSelectedResolvedRef.current = new Set(selectedResolvedSet);
-          
-          // ============================================================================
-          // SELECT EVENT HANDLER: Re-enable morphs on explicit UI selection + RESELECT RESET
-          // ============================================================================
-          const selectEventIdChanged = selectedEventId !== prevSelectedEventIdRef.current;
-          if (selectEventIdChanged && selectedMorphKeysFromEvent.length > 0) {
-            // Process selection event: re-enable exact morph keys that were selected
-            // CRITICAL: Resolve UI keys to actual slot keys (handles case-insensitive matching)
-            for (const uiKey of selectedMorphKeysFromEvent) {
-              if (userKeysSet.has(uiKey)) continue; // User sliders are always exempt
-              
-              // Resolve UI key to actual slot keys
-              const resolved = resolveMorphKeys(uiKey);
-              for (const resolvedKey of resolved) {
-                if (!morphSlots.has(resolvedKey)) continue;
-                
-                // ============================================================================
-                // RESELECT RESET: Clear all per-key state for newly selected morph
-                // ============================================================================
-                // This ensures newly selected morphs start from a fresh, correct state
-                // and cannot get stuck in "dead state" (stale refs, locks, uninitialized caches)
-                
-                // Clear ART state (remove any stale leftovers)
-                artMem.delete(resolvedKey);
-                
-                // Clear smoothing state (will be re-initialized on first write)
-                morphSmooth.delete(resolvedKey);
-                
-                // Clear any locks/killed/forceZero remnants (if they exist)
-                killedMorphsRef.current.delete(resolvedKey);
-                forceZeroRef.current.delete(resolvedKey);
-                deselectedLockRef.current.delete(resolvedKey);
-                removedToResetRef.current.delete(resolvedKey);
-                
-                // Re-bind check: verify slot is valid (mesh + index in range)
-                const slots = morphSlots.get(resolvedKey);
-                if (slots && slots.length > 0) {
-                  for (const slot of slots) {
-                    // Verify mesh and index are valid
-                    if (!slot.mesh || !slot.mesh.morphTargetInfluences) {
-                      if (process.env.NODE_ENV !== 'production' && DEV_LOGS) {
-                        console.warn('[RESELECT RESET] Invalid slot binding for:', resolvedKey, 'mesh missing or influences missing');
-                      }
-                      continue;
-                    }
-                    if (slot.index < 0 || slot.index >= (slot.mesh.morphTargetInfluences.length || 0)) {
-                      if (process.env.NODE_ENV !== 'production' && DEV_LOGS) {
-                        console.warn('[RESELECT RESET] Invalid slot index for:', resolvedKey, 'index:', slot.index, 'max:', slot.mesh.morphTargetInfluences.length);
-                      }
-                      continue;
-                    }
-                    
-                    // Seed morphSmooth with current influence (if valid)
-                    const currentInfluence = slot.mesh.morphTargetInfluences[slot.index] ?? 0;
-                    if (Number.isFinite(currentInfluence)) {
-                      morphSmooth.set(resolvedKey, currentInfluence);
-                    } else {
-                      // If current influence is invalid, start from 0
-                      morphSmooth.set(resolvedKey, 0);
-                      setMorphByKey(resolvedKey, 0);
-                    }
-                    
-                    // Reset health check tracking
-                    lastWriteAt.set(resolvedKey, now);
-                    lastTouchAt.set(resolvedKey, now);
-                  }
-                } else {
-                  // No slots found - this shouldn't happen if morphSlots.has() passed
-                  if (process.env.NODE_ENV !== 'production' && DEV_LOGS) {
-                    console.warn('[RESELECT RESET] No slots found for:', resolvedKey);
-                  }
-                }
-              }
-            }
-            
-            // Update event ID ref
-            prevSelectedEventIdRef.current = selectedEventId;
-            
-            // If morphs were selected, force apply (mark dirty) to ensure selection takes effect
-            if (selectedMorphKeysFromEvent.length > 0) {
-              restDirtyRef.current = true;
-            }
-          }
 
           // Morph apply runs every frame (identical for REST and animations)
             // MECHANICAL 1:1 APPLY with minimal visual smoothing
@@ -2946,7 +2609,7 @@ const featRef = useRef<AudioFeatures>({
             }
 
             touchedSet.add(key);
-            lastTouchAt.set(key, now);
+            if (DEV_LOGS) lastTouchAt.set(key, now);
             const prev = desired.get(key) ?? 0;
             desired.set(key, clamp01(prev + mapped01));
             if (fkTrigger) desiredTriggerMap.set(key, true);
@@ -3131,8 +2794,7 @@ const featRef = useRef<AudioFeatures>({
               // Track for next frame
               morphSmooth.set(mk, applied);
               
-              // Update health check tracking
-              lastWriteAt.set(mk, now);
+              if (DEV_LOGS) lastWriteAt.set(mk, now);
               
               // DEBUG: Log ART writes (top 5 per frame, throttled)
               if (process.env.NODE_ENV !== 'production' && DEV_LOGS) {
@@ -3201,8 +2863,7 @@ const featRef = useRef<AudioFeatures>({
               // If value is very small, set to 0 and delete to avoid accumulation
               if (Math.abs(decayed) < 0.0005) {
                 morphSmooth.delete(mk);
-                // Update health check tracking (even when deleting)
-                lastWriteAt.set(mk, now);
+                if (DEV_LOGS) lastWriteAt.set(mk, now);
                 setMorphByKey(mk, 0);
               } else {
                 // Update smooth state and write to mesh
@@ -3224,8 +2885,7 @@ const featRef = useRef<AudioFeatures>({
         
         setMorphByKey(name, clamp01(val));
         
-        // Update health check tracking
-        lastWriteAt.set(name, now);
+        if (DEV_LOGS) lastWriteAt.set(name, now);
       }
       
           // Apply unselected morph reset BEFORE leaving this block (deterministic: unselected = 0)
@@ -3360,8 +3020,7 @@ const featRef = useRef<AudioFeatures>({
               
               // Top light: update position (position logic is separate from intensity)
               if (lightId === "Top") {
-      const cameraForward = new THREE.Vector3();
-      camera.getWorldDirection(cameraForward);
+                camera.getWorldDirection(cameraForward);
                 const topPos = getTopLightPosition(smoothed, { x: cameraForward.x, y: cameraForward.y, z: cameraForward.z });
       top.position.set(topPos[0], topPos[1], topPos[2]);
               }
@@ -3387,7 +3046,8 @@ const featRef = useRef<AudioFeatures>({
           // CRITICAL: This runs for BOTH REST and animations
           if (!isCanvasOnly) {
             const EPSILON = 0.001; // Threshold for "effectively zero"
-            const totalFixtureIntensity = Object.values(smoothedLightIntensitiesRef.current).reduce((a, b) => a + b, 0);
+            let totalFixtureIntensity = 0;
+            for (const id in smoothedLightIntensitiesRef.current) totalFixtureIntensity += smoothedLightIntensitiesRef.current[id];
             
             if (totalFixtureIntensity <= EPSILON) {
               // Enforce: all scene lights intensity = 0
@@ -3508,9 +3168,6 @@ const featRef = useRef<AudioFeatures>({
                   
                   // Check if it was skipped by guards (gate enabled = selectedResolvedSet was populated this frame, i.e. morphSlots.size > 0)
                   const wasSkippedByGate = selectedResolvedSet.size > 0 && !selectedResolvedSet.has(mk);
-                  const isKilled = killedMorphsRef.current.has(mk);
-                  const isForceZero = forceZeroRef.current.has(mk);
-                  const isLocked = deselectedLockRef.current.has(mk);
                   
                   // Log health check (throttled to once per morph per 10 seconds)
                   const healthCheckKey = `__healthCheck_${mk}`;
@@ -3532,9 +3189,6 @@ const featRef = useRef<AudioFeatures>({
                       timeSinceWrite: Math.round(timeSinceWrite),
                       timeSinceTouch: Math.round(timeSinceTouch),
                       wasSkippedByGate,
-                      isKilled,
-                      isForceZero,
-                      isLocked,
                       currentInfluence: slotInfo[0]?.currentInfluence ?? null,
                     });
                     (window as any)[healthCheckKey] = now;
@@ -3546,12 +3200,6 @@ const featRef = useRef<AudioFeatures>({
           
           // Camera preset: save/restore per-preset state; lerp only when user just clicked a preset (editor only)
           if (!isCanvasOnly && controls) {
-            const FOV_50MM = 40;
-            const DEFAULT_PRESETS: Record<string, { pos: { x: number; y: number; z: number }; targetY: number }> = {
-              cam1: { pos: { x: 0, y: 1.25, z: 3.2 }, targetY: 0.9 },
-              cam2: { pos: { x: 0, y: 1.42, z: 1.0 }, targetY: 1.3 },
-              cam3: { pos: { x: 0, y: 1.46, z: 0.4 }, targetY: 1.46 },
-            };
 
             if (presetToSaveRef.current) {
               const key = presetToSaveRef.current;
@@ -3566,7 +3214,7 @@ const featRef = useRef<AudioFeatures>({
             const cam = activeCamRef.current;
             const shouldLerp = lastPresetReachedRef.current !== cam;
             const saved = savedCameraStateRef.current[cam];
-            const defaultPreset = DEFAULT_PRESETS[cam];
+            const defaultPreset = DEFAULT_CAMERA_PRESETS[cam];
             const targetPos = saved
               ? saved.position
               : defaultPreset
@@ -3591,78 +3239,31 @@ const featRef = useRef<AudioFeatures>({
             }
           }
           
-          if (gltfRoot) updateEyePupilGlow(gltfRoot, bloomPass, dt); else updateEyePupilGlow(null, bloomPass, dt);
-          // CRITICAL: Always render (for both REST and animations)
+          updateEyePupilGlow(eyeGlowTarget, bloomPass, dt);
+          rendered = true;
           doMainRender();
-          lastPolygonCount = renderer.info.render.triangles || 0;
-          renderer.info.reset();
-          onAfterRenderRef.current?.();
         } // End of if (mixer && gltfRoot) - update pipeline
       } // End of if (gltfRoot) - animation handling
       
-      // CRITICAL: Always render, even if conditions above aren't met
-      // This prevents white/pink canvas when model isn't loaded yet
-      if (!gltfRoot || !mixer || !activeAction || !animOnRef.current) {
-        // Build selectedResolvedSet for unselected reset (even when model not loaded)
-        const selectedResolvedSetForReset = new Set<string>();
-        const userMorphsForReset = userMorphsRef.current ?? {};
-        const userKeysForReset = new Set(Object.keys(userMorphsForReset));
-        for (const uiKey of (selectedMorphKeysRef.current ?? [])) {
-          if (userKeysForReset.has(uiKey)) continue;
-          const resolved = resolveMorphKeys(uiKey);
-          for (const resolvedKey of resolved) {
-            if (morphSlots.has(resolvedKey)) {
-              selectedResolvedSetForReset.add(resolvedKey);
-            }
-          }
-        }
-        // FAIL-OPEN: Only apply reset if Selected Gate is enabled
-        if (selectedResolvedSetForReset.size > 0) {
-          applyUnselectedMorphReset(selectedResolvedSetForReset, userKeysForReset);
-        }
-        if (gltfRoot) updateEyePupilGlow(gltfRoot, bloomPass, dt); else updateEyePupilGlow(null, bloomPass, dt);
-        doMainRender();
-        lastPolygonCount = renderer.info.render.triangles || 0;
-        renderer.info.reset();
-        onAfterRenderRef.current?.();
+      // Always render something, even when the model isn't loaded yet (prevents white/pink canvas).
+      if (!rendered) {
+        rendered = true;
+        renderFallback(dt);
       }
     } catch (error) {
         // Never let animate loop crash - always continue rendering
         console.error("[RendererCanvas] Error in animate loop:", error);
-        try {
-          // Build selectedResolvedSet for unselected reset (even in error case)
-          const selectedResolvedSetForReset = new Set<string>();
-          const userMorphsForReset = userMorphsRef.current ?? {};
-          const userKeysForReset = new Set(Object.keys(userMorphsForReset));
-          for (const uiKey of (selectedMorphKeysRef.current ?? [])) {
-            if (userKeysForReset.has(uiKey)) continue;
-            const resolved = resolveMorphKeys(uiKey);
-            for (const resolvedKey of resolved) {
-              if (morphSlots.has(resolvedKey)) {
-                selectedResolvedSetForReset.add(resolvedKey);
-              }
-            }
+        if (!rendered) {
+          try {
+            renderFallback(1 / 60);
+          } catch (renderError) {
+            console.error("[RendererCanvas] Error in renderer.render():", renderError);
           }
-          // FAIL-OPEN: Only apply reset if Selected Gate is enabled
-          if (selectedResolvedSetForReset.size > 0) {
-            applyUnselectedMorphReset(selectedResolvedSetForReset, userKeysForReset);
-          }
-          if (gltfRoot) updateEyePupilGlow(gltfRoot, bloomPass, 1 / 60); else updateEyePupilGlow(null, bloomPass, 1 / 60);
-          doMainRender();
-          lastPolygonCount = renderer.info.render.triangles || 0;
-          renderer.info.reset();
-          onAfterRenderRef.current?.();
-        } catch (renderError) {
-          console.error("[RendererCanvas] Error in renderer.render():", renderError);
         }
       }
 
       // Schedule next: rAF normally; when using interval fallback (Syphon), interval drives us
       if (!intervalFallbackActive) rafId = requestAnimationFrame(animate);
-    };
-
-    const startRafLoop = () => {
-      rafId = requestAnimationFrame(animate);
     };
 
     const streamOutputActive = () =>
@@ -3703,22 +3304,13 @@ const featRef = useRef<AudioFeatures>({
       animate();
     }
 
-    const onResize = () => {
-      const w = streamOutputSize ? streamOutputSize[0] : mount.clientWidth;
-      const h = streamOutputSize ? streamOutputSize[1] : mount.clientHeight;
-      camera.aspect = w / Math.max(1, h);
-      camera.updateProjectionMatrix();
-      renderer.setSize(w, h);
-      renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
-      composer.setSize(w, h);
-      composer.setPixelRatio(renderer.getPixelRatio());
-      bloomPass.resolution.set(w, h);
-      setDbg((d) => ({ ...d, w, h, last: `resize ${w}x${h}` }));
-    };
+    const onResize = () => applySize("resize");
 
     window.addEventListener("resize", onResize);
 
     return () => {
+      cancelLoad?.();
+      cancelAnimationFrame(settleRafId);
       if (rafId) cancelAnimationFrame(rafId);
       if (intervalId) clearInterval(intervalId);
       if (typeof document !== "undefined") {
@@ -3745,13 +3337,21 @@ const featRef = useRef<AudioFeatures>({
         disposeObject(gltfRoot);
         gltfRoot = null;
         emissiveMeshesCache = [];
+        wireOverlays = [];
+        eyeGlowTarget = null;
         gltfRootForBoneLookupRef.current = null;
       }
 
       scene.remove(characterGroup);
       sceneRef.current = null;
 
+      composer.dispose();
+      bloomPass.dispose();
       renderer.dispose();
+      // Free the GPU context right away. Browsers cap the number of live contexts, and
+      // otherwise the old model's GPU memory lingers until garbage collection.
+      renderer.forceContextLoss();
+      if (rendererRef.current === renderer) rendererRef.current = null;
       renderer.domElement.remove();
     };
   }, [enableOrbitControls, isCanvasOnly, logMorphTargets, modelUrl, selectedAvatarId, targetHeight, streamOutputSize?.[0], streamOutputSize?.[1]]);

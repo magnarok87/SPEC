@@ -18,6 +18,7 @@ export type RenderState = {
 
 export type RenderStateMessage =
   | { type: "REQUEST_STATE"; senderId: string }
+  | { type: "PUBLISHER_READY"; senderId: string }
   | { type: "STATE_SNAPSHOT"; payload: RenderState; senderId: string }
   | { type: "STATE_UPDATE"; payload: RenderState; senderId: string };
 
@@ -36,6 +37,7 @@ export class RenderStatePublisher {
   private channel: BroadcastChannel;
   private senderId: string;
   private lastPublishTime: number = 0;
+  private hasSubscriber = false; // publish nothing until a window has asked for state
   private camera: THREE.PerspectiveCamera | THREE.OrthographicCamera;
   private controls: OrbitControls | null;
   private lights: Map<string, THREE.Light>;
@@ -64,10 +66,14 @@ export class RenderStatePublisher {
       this.channel.onmessage = (event) => {
         const msg = event.data as RenderStateMessage;
         if (msg.type === "REQUEST_STATE" && msg.senderId !== this.senderId) {
+          this.hasSubscriber = true;
           // Immediately send current state snapshot
           this.publishSnapshot();
         }
       };
+
+      // Windows opened before this publisher (e.g. editor reload) ask again when they see this
+      this.channel.postMessage({ type: "PUBLISHER_READY", senderId: this.senderId });
 
       // Listen for controls change events
       if (controls) {
@@ -149,7 +155,7 @@ export class RenderStatePublisher {
    * Publish state update if changed (throttled)
    */
   publishIfChanged(): void {
-    if (!this.channel) return;
+    if (!this.channel || !this.hasSubscriber) return;
 
     const now = performance.now();
     if (now - this.lastPublishTime < FRAME_INTERVAL_MS) {
@@ -169,7 +175,7 @@ export class RenderStatePublisher {
    * Force immediate publish
    */
   publishImmediate(): void {
-    if (!this.channel) return;
+    if (!this.channel || !this.hasSubscriber) return;
     const state = this.getRenderState();
     this.channel.postMessage({
       type: "STATE_UPDATE",
@@ -235,6 +241,7 @@ export class RenderStateSubscriber {
       this.onMessage = (event: MessageEvent) => {
         const msg = event.data as RenderStateMessage;
 
+        if (msg.type === "PUBLISHER_READY") this.requestState();
         if (msg.type === "STATE_SNAPSHOT" || msg.type === "STATE_UPDATE") {
           if (msg.senderId !== this.senderId) {
             this.applyRenderState(msg.payload);

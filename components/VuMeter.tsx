@@ -1,13 +1,31 @@
 "use client";
 
-import React, { useEffect, useRef, useState, useMemo } from "react";
+import React, { useEffect, useRef, useState } from "react";
 
 type VuMeterProps = {
   label: string;
-  value: number; // 0..1 normalized OR 0..100 linear value (will be normalized to 0-100)
+  valueRef: { readonly current: number }; // Live 0..1 normalized OR 0..100 linear value (will be normalized to 0-100)
   isIntensity?: boolean; // true for INTENSITY (more aggressive), false for MOOD (calmer)
   active?: boolean; // when false, needle sinks to 0
 };
+
+// ============================================================================
+// ANGULAR COORDINATE SYSTEM (SINGLE SOURCE OF TRUTH)
+// ============================================================================
+
+// Angular offset: -90° to correct rotation (arc was 90° too late/clockwise)
+const ANGLE_OFFSET_DEG = -90;
+
+// Base angles for value mapping (before offset)
+// value 0 → -90°, value 50 → 0°, value 100 → +90°
+const valueToBaseAngle = (val: number): number => -90 + (val / 100) * 180;
+
+// Apply offset to get final angle for rendering (arc, ticks, labels)
+const valueToAngle = (val: number): number => valueToBaseAngle(val) + ANGLE_OFFSET_DEG;
+
+// Needle-specific offset: +90° clockwise to match corrected scale
+const NEEDLE_OFFSET_DEG = +90;
+const needleAngle = (val: number): number => valueToAngle(val) + NEEDLE_OFFSET_DEG;
 
 /**
  * Professional Analog VU Meter Component
@@ -22,22 +40,19 @@ type VuMeterProps = {
  * IMPORTANT: Values are linear 0-100, NOT decibels. Scale shows 0-100.
  * Only the needle indicates the value; no inner fill.
  */
-export default function VuMeter({ label, value, isIntensity = false, active = true }: VuMeterProps) {
-  // Normalize input: if value is 0..1, scale to 0..100; if already 0..100, use as-is
-  const normalizedInput = value > 1.0 ? value : value * 100;
-
-  // Target value in a ref so the RAF loop doesn't restart on every prop change (avoids needle jitter)
-  const targetValueRef = useRef(normalizedInput);
-  targetValueRef.current = normalizedInput;
-
-  // Needle motion only (fast with inertia)
-  const [needleValue, setNeedleValue] = useState(0);
+export default function VuMeter({ label, valueRef, isIntensity = false, active = true }: VuMeterProps) {
+  // The needle moves every frame, so it is written straight to the DOM instead of React state
+  const needleRef = useRef<SVGGElement | null>(null);
+  const numberRef = useRef<HTMLDivElement | null>(null);
+  const needleValueRef = useRef(0);
   const needleVelocityRef = useRef(0);
-  const lastUpdateRef = useRef<number>(performance.now());
+  const lastUpdateRef = useRef<number>(0);
   const animationFrameRef = useRef<number | null>(null);
 
   // Mechanical motion: single continuous RAF loop; reads target from ref so we don't restart on every value change
   useEffect(() => {
+    let shownAngle = "";
+    let shownNumber = "";
     const update = () => {
       const now = performance.now();
       const dt = (now - lastUpdateRef.current) / 1000; // Convert to seconds
@@ -48,7 +63,9 @@ export default function VuMeter({ label, value, isIntensity = false, active = tr
         return;
       }
 
-      const desired = active ? targetValueRef.current : 0;
+      // Normalize input: if value is 0..1, scale to 0..100; if already 0..100, use as-is
+      const raw = valueRef.current;
+      const desired = active ? (raw > 1.0 ? raw : raw * 100) : 0;
       const clampedValue = Math.max(0, Math.min(100, desired));
 
       // Motion parameters: INTENSITY is more aggressive, MOOD is calmer
@@ -61,7 +78,7 @@ export default function VuMeter({ label, value, isIntensity = false, active = tr
       const MAX_NEEDLE_RATE_PER_SEC = 10; // 10 units (10%) per second on 0–100 scale
       const maxStep = MAX_NEEDLE_RATE_PER_SEC * dt;
 
-      setNeedleValue((prev) => {
+      const step = (prev: number) => {
         const target = clampedValue;
         const error = target - prev;
         const isRising = error > 0;
@@ -96,13 +113,25 @@ export default function VuMeter({ label, value, isIntensity = false, active = tr
         newValue = Math.max(0, Math.min(100, newValue));
 
         // Limit rate: max 10% per second so needle doesn't jump
-        const step = newValue - prev;
-        const clampedStep = Math.max(-maxStep, Math.min(maxStep, step));
+        const clampedStep = Math.max(-maxStep, Math.min(maxStep, newValue - prev));
         newValue = prev + clampedStep;
         needleVelocityRef.current = clampedStep / dt; // keep velocity in sync with actual motion
 
         return newValue;
-      });
+      };
+      needleValueRef.current = step(needleValueRef.current);
+
+      // Touch the DOM only when something visible changed (the needle has a costly glow filter)
+      const angle = needleAngle(needleValueRef.current).toFixed(2);
+      if (angle !== shownAngle) {
+        shownAngle = angle;
+        needleRef.current?.setAttribute("transform", `rotate(${angle})`);
+      }
+      const number = String(Math.round(needleValueRef.current));
+      if (number !== shownNumber) {
+        shownNumber = number;
+        if (numberRef.current) numberRef.current.textContent = number;
+      }
 
       animationFrameRef.current = requestAnimationFrame(update);
     };
@@ -114,36 +143,11 @@ export default function VuMeter({ label, value, isIntensity = false, active = tr
         cancelAnimationFrame(animationFrameRef.current);
       }
     };
-  }, [isIntensity, active]); // Only restart loop when isIntensity or active changes, not on every value change
+  }, [isIntensity, active, valueRef]); // Only restart loop when isIntensity or active changes, not on every value change
 
   // Avoid SSR/client hydration mismatches from tiny float differences (Node vs browser Math trig).
   // Round SVG coordinates to a stable precision.
   const r = (n: number) => Math.round(n * 10000) / 10000;
-
-  // ============================================================================
-  // ANGULAR COORDINATE SYSTEM (SINGLE SOURCE OF TRUTH)
-  // ============================================================================
-  
-  // Angular offset: -90° to correct rotation (arc was 90° too late/clockwise)
-  const ANGLE_OFFSET_DEG = -90;
-  
-  // Base angles for value mapping (before offset)
-  // value 0 → -90°, value 50 → 0°, value 100 → +90°
-  const valueToBaseAngle = (val: number): number => {
-    const normalized = val / 100; // 0..1
-    return -90 + normalized * 180; // -90 to +90 degrees
-  };
-  
-  // Apply offset to get final angle for rendering (arc, ticks, labels)
-  const valueToAngle = (val: number): number => {
-    return valueToBaseAngle(val) + ANGLE_OFFSET_DEG;
-  };
-
-  // Needle-specific offset: +90° clockwise to match corrected scale
-  const NEEDLE_OFFSET_DEG = +90;
-  
-  // Needle angle: apply both base offset and needle-specific offset
-  const needleAngle = valueToAngle(needleValue) + NEEDLE_OFFSET_DEG;
 
   // Arc start/end angles (with offset applied)
   const arcStart = valueToAngle(0);   // Left endpoint (value 0)
@@ -364,7 +368,8 @@ export default function VuMeter({ label, value, isIntensity = false, active = tr
         {/* Needle: rotates around center hub, extends outward */}
         <g transform={`translate(${centerX}, ${centerY})`}>
           <g
-            transform={`rotate(${needleAngle})`}
+            ref={needleRef}
+            transform={`rotate(${needleAngle(0)})`} // start position; moved by the loop above
             style={{
               transformOrigin: "0 0", // Pivot at center (0,0 relative to translate)
             }}
@@ -434,6 +439,7 @@ export default function VuMeter({ label, value, isIntensity = false, active = tr
         </div>
         {/* Live value display (0-100 integer) */}
         <div
+          ref={numberRef}
           style={{
             fontSize: 14,
             fontWeight: 600,
@@ -442,7 +448,7 @@ export default function VuMeter({ label, value, isIntensity = false, active = tr
             textRendering: "geometricPrecision",
           }}
         >
-          {Math.round(needleValue)}
+          0
         </div>
       </div>
     </div>

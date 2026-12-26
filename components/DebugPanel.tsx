@@ -126,17 +126,18 @@ function getLastDescriptor(snapshots: AllSnapshots, key: (typeof INFLUENCE_KEYS)
 
 export default function DebugPanel({
   docked = false,
-  /** When provided (World Data): values sent to parameters – display these so they match the parameter panel to the right. */
-  parameterValues,
+  /** When provided (World Data): reads the values sent to parameters – display these so they match the parameter panel to the right. */
+  getParameterValues,
 }: {
   docked?: boolean;
-  parameterValues?: Record<string, number>;
+  getParameterValues?: () => Record<string, number>;
 }) {
-  const intervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const rootRef = useRef<HTMLDivElement | null>(null);
   const [lastResult, setLastResult] = useState<{
     influences: Record<string, number>;
     calibrationBounds?: Record<string, CalibrationBounds>;
     snapshots: AllSnapshots | null;
+    parameterValues?: Record<string, number>;
   } | null>(null);
 
   useEffect(() => {
@@ -147,20 +148,38 @@ export default function DebugPanel({
         influences: result.influences,
         calibrationBounds: result.calibrationBounds,
         snapshots,
+        parameterValues: getParameterValues?.(),
       });
     };
     tickFn();
-    intervalRef.current = setInterval(tickFn, UPDATE_INTERVAL_MS);
-    return () => {
-      if (intervalRef.current) {
-        clearInterval(intervalRef.current);
-        intervalRef.current = null;
+
+    // The page mounts this panel several times (desktop, mobile, layout measurement).
+    // Only the one that can be seen keeps updating.
+    let intervalId: ReturnType<typeof setInterval> | null = null;
+    const setTicking = (on: boolean) => {
+      if (on && intervalId === null) intervalId = setInterval(tickFn, UPDATE_INTERVAL_MS);
+      if (!on && intervalId !== null) {
+        clearInterval(intervalId);
+        intervalId = null;
       }
     };
-  }, []);
+    const root = rootRef.current;
+    if (!root || typeof IntersectionObserver === "undefined") {
+      setTicking(true);
+      return () => setTicking(false);
+    }
+    const observer = new IntersectionObserver((entries) => {
+      setTicking(entries[entries.length - 1].isIntersecting);
+    });
+    observer.observe(root);
+    return () => {
+      observer.disconnect();
+      setTicking(false);
+    };
+  }, [getParameterValues]);
 
   // When parameterValues provided (World Data): show those so they match the parameter panel. Else: raw influences.
-  const displayValues = parameterValues ?? lastResult?.influences ?? {};
+  const displayValues = lastResult?.parameterValues ?? lastResult?.influences ?? {};
 
   const baseStyle: React.CSSProperties = {
     fontFamily: "ui-monospace, monospace",
@@ -179,9 +198,9 @@ export default function DebugPanel({
     : { ...baseStyle, position: "fixed", bottom: 12, left: 12, zIndex: 9999 };
 
   return (
-    <div style={outerStyle}>
+    <div ref={rootRef} style={outerStyle}>
       <div style={{ marginBottom: 4, fontSize: 10, color: "#888" }}>
-        {parameterValues ? "=== Parametere (tilsvarer høyre panel) ===" : "=== Calibration ==="}
+        {getParameterValues ? "=== Parametere (tilsvarer høyre panel) ===" : "=== Calibration ==="}
       </div>
       {INFLUENCE_KEYS.map((key) => {
         const v = displayValues[key] ?? 0;

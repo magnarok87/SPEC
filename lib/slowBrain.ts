@@ -39,13 +39,13 @@ export async function initSlowBrain(): Promise<boolean> {
 }
 
 /**
- * Run slow brain inference on a PCM16k mono audio chunk
- * @param pcm16kMono - Float32Array of 16kHz mono samples (~1 second = 16000 samples)
+ * Run slow brain inference.
+ * Uses DSP features only. A future ONNX model will also need ~1 second of 16kHz mono samples;
+ * collecting those costs work on every frame, so add it together with the model.
  * @param dspFeatures - Optional DSP features for fallback heuristic
  * @returns AI features {energy, darkness, density}
  */
 export function runSlowBrain(
-  pcm16kMono: Float32Array,
   dspFeatures?: {
     rms: number;
     low: number;

@@ -146,6 +146,8 @@ function stop() {
     reconnectTimer = null;
   }
   if (ws) {
+    // Detach first: close() fires onclose later, which would reconnect after stop
+    ws.onopen = ws.onmessage = ws.onerror = ws.onclose = null;
     ws.close();
     ws = null;
   }

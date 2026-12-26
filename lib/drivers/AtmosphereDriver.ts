@@ -20,6 +20,7 @@ let error: DriverError | undefined;
 let meta: DriverMeta | undefined;
 let pollTimer: ReturnType<typeof setInterval> | null = null;
 let userDisabled = false;
+let pollInFlight = false; // a slow response must not pile up overlapping requests
 
 function getSnapshot(): AtmosphereSnapshot {
   return {
@@ -35,7 +36,8 @@ function getSnapshot(): AtmosphereSnapshot {
 }
 
 async function poll() {
-  if (userDisabled) return;
+  if (userDisabled || pollInFlight) return;
+  pollInFlight = true;
   try {
     const res = await fetch(API_URL, { signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) });
     const data = (await res.json()) as {
@@ -73,6 +75,8 @@ async function poll() {
     error = { message: e instanceof Error ? e.message : String(e) };
     status = "error";
     lastDescriptor = `error: ${e instanceof Error ? e.message : String(e)}`;
+  } finally {
+    pollInFlight = false;
   }
 }
 
