@@ -6,7 +6,7 @@ export const runtime = "nodejs";
 type ModelEntry = { id: string; name: string; url: string };
 
 const DESKTOP_URL =
-  "https://n2ua1smvdnzlzemf.public.blob.vercel-storage.com/models/Female-Gn0elB8y2vMHtx8R8mC1Z5uVfhAIJN.glb";
+  "https://n2ua1smvdnzlzemf.public.blob.vercel-storage.com/models/Female-lossless.glb";
 const MOBILE_URL =
   "https://n2ua1smvdnzlzemf.public.blob.vercel-storage.com/models/Female-mobile-v2.glb";
 
