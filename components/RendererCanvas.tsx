@@ -3371,7 +3371,7 @@ export default function RendererCanvas({
       {/* ✅ Visible model debug (hidden in canvas-only window + mobile) */}
       {!isCanvasOnly && (
       <div
-        className="rendererDebugOverlay"
+        className={`rendererDebugOverlay${dbg.phase === "ERROR" ? " isError" : ""}`}
         style={{
           position: "absolute",
           left: 12,
@@ -3391,7 +3391,8 @@ export default function RendererCanvas({
           MODEL {dbg.phase}
           <span style={{ opacity: 0.6, marginLeft: 8 }}>{dbg.w}×{dbg.h}</span>
         </div>
-        <div style={{ opacity: 0.75, marginTop: 6, wordBreak: "break-all" }}>url: {dbg.url}</div>
+        {/* The address differs between server and phone; only text, so React may keep the server's */}
+        <div suppressHydrationWarning style={{ opacity: 0.75, marginTop: 6, wordBreak: "break-all" }}>url: {dbg.url}</div>
         <div style={{ opacity: 0.6, marginTop: 6 }}>last: {dbg.last}</div>
         <div style={{ opacity: 0.75, marginTop: 6, display: "flex", justifyContent: "space-between", gap: 12 }}>
           <span>FPS: {dbg.fps}</span>

@@ -1,9 +1,10 @@
 "use client";
 
-import React, { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { memo, useCallback, useEffect, useRef, useState } from "react";
 import { AUDIO_TUNING, FeatureTuning, LegacyOnsetTuning } from "../lib/audioTuning";
 import { initSlowBrain, runSlowBrain, resetSlowBrain, type AiFeatures } from "../lib/slowBrain";
-import DebugPanel from "./DebugPanel";
+import WorldDataList from "./panels/WorldDataList";
+import { createInputGain, updateInputGain } from "../lib/autoGain";
 
 /**
  * ✅ Features include:
@@ -26,7 +27,7 @@ export type AudioFeatures = {
 
 /**
  * Raw lighting features: truly raw values BEFORE any shaping/gating/normalization
- * These are used ONLY for lighting and are independent of analysisGainUI
+ * These are used ONLY for lighting and are independent of the avatar's input gain
  */
 export type LightingRawFeatures = {
   rmsRaw: number;      // True RMS from time domain
@@ -47,13 +48,27 @@ export type LightingRawFeatures = {
   flatnessRaw: number; // Spectral flatness 200-8000 Hz (for noise detection)
 };
 
+export type InputSource = "audio" | "world";
+
+type Status = "starting" | "running" | "waiting" | "blocked" | "missing" | "stopped";
+
+/** Shown on top of the spectrum when no sound comes in. Pressing it tries again. */
+const STATUS_TEXT: Record<Exclude<Status, "running">, string> = {
+  starting: "Allow the microphone to let sound in",
+  waiting: "Tap to start",
+  blocked: "Microphone is blocked. Allow it in the browser, then tap here",
+  missing: "No sound input found. Connect one, then tap here",
+  stopped: "Sound input stopped. Tap to start again",
+};
+
 type Props = {
   onFeatures: (f: AudioFeatures, analysisGain?: number, auto?: AudioFeatures, raw?: LightingRawFeatures, ai?: AiFeatures) => void; // Hot features + analysisGain + optional auto + optional raw (lighting) + optional AI features (World Data)
   onPlayState?: (playing: boolean) => void;
-  /** Notify parent when input selection changes (e.g. "worldData" vs device id). */
-  onInputChange?: (selectedId: string) => void;
-  /** World Data: reads the values sent to parameters (source id → 0..1). DebugPanel shows these so they match the parameter panel. */
-  getWorldParameterValues?: () => Record<string, number>;
+  /** What drives the avatar. The sound input keeps running in "world" too, so lights can follow it. */
+  source: InputSource;
+  onSourceChange: (source: InputSource) => void;
+  /** World Data: reads the values sent to parameters (source id → 0..1) */
+  getWorldParameterValues: () => Record<string, number>;
 };
 
 type SpectrumTheme = {
@@ -212,7 +227,7 @@ function runLegacyOnsetEngine(
   return shaped;
 }
 
-function AudioController({ onFeatures, onPlayState, onInputChange, getWorldParameterValues }: Props) {
+function AudioController({ onFeatures, onPlayState, source, onSourceChange, getWorldParameterValues }: Props) {
   // WebAudio
   const ctxRef = useRef<AudioContext | null>(null);
   const analyserHotRef = useRef<AnalyserNode | null>(null); // Hot analyser (after analysisGain, for parameters/avatar)
@@ -253,25 +268,18 @@ function AudioController({ onFeatures, onPlayState, onInputChange, getWorldParam
   const isRunningRef = useRef<boolean>(false);
 
   // UI
-  const [ready, setReady] = useState(false);
-  const [running, setRunning] = useState(false);
-
-  const [devices, setDevices] = useState<MediaDeviceInfo[]>([]);
-  const [selectedDeviceId, setSelectedDeviceId] = useState<string>("worldData");
-  const selectedDeviceIdRef = useRef(selectedDeviceId);
+  const [status, setStatus] = useState<Status>("starting");
+  const sourceRef = useRef(source);
   useEffect(() => {
-    selectedDeviceIdRef.current = selectedDeviceId;
-  }, [selectedDeviceId]);
+    sourceRef.current = source;
+  }, [source]);
   const onFeaturesRef = useRef(onFeatures);
   useEffect(() => {
     onFeaturesRef.current = onFeatures;
   }, [onFeatures]);
-  useEffect(() => {
-    onInputChange?.(selectedDeviceId);
-  }, [selectedDeviceId, onInputChange]);
 
-  // defaults from tuning
-  const [analysisGainUI, setAnalysisGainUI] = useState(AUDIO_TUNING.ui.defaultAnalysisGain);
+  // Automatic gain for avatar/parameters
+  const inputGainRef = useRef(createInputGain(AUDIO_TUNING.ui.defaultAnalysisGain));
 
   // ✅ Spectrum canvas
   const spectrumWrapRef = useRef<HTMLDivElement | null>(null);
@@ -359,8 +367,9 @@ const onsetPulseRef = useRef({
     const canvas = spectrumCanvasRef.current;
     if (!wrap || !canvas) return;
 
-    const w = Math.max(1, wrap.clientWidth);
-    const h = Math.max(1, wrap.clientHeight);
+    const w = wrap.clientWidth;
+    const h = wrap.clientHeight;
+    if (!w || !h) return; // hidden tab
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
 
     const needW = Math.floor(w * dpr);
@@ -404,7 +413,7 @@ const onsetPulseRef = useRef({
     const ctx = canvas.getContext("2d");
     if (!ctx) return;
 
-    const wrapper = canvas.closest(".ui-waveform") as HTMLElement | null;
+    const wrapper = canvas.closest(".inputView") as HTMLElement | null;
     const w = canvas.width;
     const h = canvas.height;
 
@@ -437,8 +446,9 @@ const onsetPulseRef = useRef({
     };
 
     // grid labels
-    const marks = [20, 50, 100, 200, 500, 1000, 2000, 5000, 10000, 20000].filter((f) => f <= fMax);
-    ctx.font = `${Math.max(10, Math.floor(h * 0.12))}px monospace`;
+    const marks = [50, 100, 200, 500, 1000, 2000, 5000, 10000].filter((f) => f <= fMax);
+    const px = w / Math.max(1, canvas.clientWidth); // canvas pixels per screen pixel
+    ctx.font = `${10 * px}px ui-monospace, Menlo, monospace`;
     ctx.textBaseline = "top";
 
     for (const f of marks) {
@@ -451,13 +461,13 @@ const onsetPulseRef = useRef({
         ctx.stroke();
       }
 
-      const label = f >= 1000 ? `${(f / 1000).toFixed(f === 1000 ? 0 : 1)}k` : `${f}`;
+      const label = f >= 1000 ? `${f / 1000}k` : `${f}`;
       ctx.fillStyle = theme.label;
-      ctx.fillText(label, x + 4, 4);
+      ctx.fillText(label, x + 4 * px, 5 * px);
     }
 
     const binCount = mag.length;
-    const barCount = Math.min(240, Math.floor(w / 6));
+    const barCount = Math.min(240, Math.floor(w / (4 * px)));
     const barW = w / barCount;
 
     const a = Math.max(0, Math.min(1, fadeAlpha));
@@ -489,28 +499,14 @@ const onsetPulseRef = useRef({
     }
   }, [getSpectrumTheme]);
 
-  // ---------- Device enumeration ----------
-  const refreshDevices = useCallback(async () => {
-    try {
-      const list = await navigator.mediaDevices.enumerateDevices();
-      setDevices(list.filter((d) => d.kind === "audioinput"));
-    } catch (e) {
-      if (process.env.NODE_ENV !== "production") console.warn("[AudioController] refreshDevices", e);
-    }
-  }, []);
-
-  useEffect(() => {
-    refreshDevices();
-    navigator.mediaDevices?.addEventListener?.("devicechange", refreshDevices);
-    return () => navigator.mediaDevices?.removeEventListener?.("devicechange", refreshDevices);
-  }, [refreshDevices]);
-
-  // Resize spectrum when layout changes
+  // Resize spectrum when its box changes size or becomes visible
   useEffect(() => {
     ensureSpectrumCanvasSize();
-    const onResize = () => ensureSpectrumCanvasSize();
-    window.addEventListener("resize", onResize);
-    return () => window.removeEventListener("resize", onResize);
+    const wrap = spectrumWrapRef.current;
+    if (!wrap) return;
+    const observer = new ResizeObserver(ensureSpectrumCanvasSize);
+    observer.observe(wrap);
+    return () => observer.disconnect();
   }, [ensureSpectrumCanvasSize]);
 
   const ensureContext = useCallback(async () => {
@@ -566,7 +562,6 @@ const onsetPulseRef = useRef({
     onsetHoldRef.current = { t: 0, low: 0, high: 0 };
 
     uiSpectrumFadeTargetRef.current = 0;
-    setRunning(false);
     onPlayState?.(false);
 
     if (uiFadeRafRef.current == null) {
@@ -577,7 +572,7 @@ const onsetPulseRef = useRef({
         const dt = Math.min(0.1, (now - lastTime) / 1000);
         lastTime = now;
         uiFadeRef.current = uiFadeRef.current * Math.exp(-dt / FADE_TAU);
-        if (selectedDeviceIdRef.current !== "worldData") {
+        if (sourceRef.current !== "world") {
           const mag = freqDataHotRef.current;
           const sr = lastSpectrumSampleRateRef.current;
           const fft = lastSpectrumFftSizeRef.current;
@@ -606,7 +601,7 @@ const onsetPulseRef = useRef({
       analyserHotRef.current = analyserHot;
 
       const analysisGain = ctx.createGain();
-      analysisGain.gain.value = analysisGainUI;
+      analysisGain.gain.value = inputGainRef.current.gain;
       analysisGainRef.current = analysisGain;
 
       // Pipeline B (lighting only): source -> lightInputTrimGain -> lightAgcGain -> analyserLight
@@ -664,48 +659,69 @@ const onsetPulseRef = useRef({
 
       sourceNodeRef.current = sourceNode;
 
-      setReady(true);
       ensureSpectrumCanvasSize();
     },
-    [ensureContext, analyserCfg.fftSize, analyserCfg.smoothingTimeConstant, analysisGainUI, ensureSpectrumCanvasSize, AUDIO_TUNING.lighting.inputTrim]
+    [ensureContext, analyserCfg.fftSize, analyserCfg.smoothingTimeConstant, ensureSpectrumCanvasSize, AUDIO_TUNING.lighting.inputTrim]
   );
 
-  const startMic = useCallback(async () => {
-    await teardownSource();
-    const ctx = await ensureContext();
-    if (ctx.state !== "running") await ctx.resume();
+  // Every start or teardown gets a new number, so a microphone that is granted late is released
+  const sessionRef = useRef(0);
 
-    const deviceIdForMedia = selectedDeviceId === "worldData" ? undefined : selectedDeviceId;
-    const constraints: MediaStreamConstraints = {
-      audio: {
-        deviceId: deviceIdForMedia ? { exact: deviceIdForMedia } : undefined,
-        echoCancellation: false,
-        noiseSuppression: false,
-        autoGainControl: false,
-      } as any,
-      video: false,
-    };
+  const start = useCallback(async () => {
+    const session = ++sessionRef.current;
+    const isStale = () => session !== sessionRef.current;
+    setStatus("starting");
+    try {
+      await teardownSource();
+      if (!navigator.mediaDevices?.getUserMedia) throw new DOMException("No sound input", "NotFoundError");
 
-    const stream = await navigator.mediaDevices.getUserMedia(constraints);
-    mediaStreamRef.current = stream;
-    // Input unplugged or revoked while running: stop cleanly instead of freezing on the last values
-    stream.getAudioTracks()[0]?.addEventListener("ended", () => {
-      if (mediaStreamRef.current === stream) void teardownSource();
-    });
+      // The system's default input. Browser voice processing would flatten the music.
+      const stream = await navigator.mediaDevices.getUserMedia({
+        audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false },
+        video: false,
+      });
+      if (isStale()) {
+        stream.getTracks().forEach((track) => track.stop());
+        return;
+      }
+      mediaStreamRef.current = stream;
+      // Input unplugged or revoked while running: stop cleanly instead of freezing on the last values
+      stream.getAudioTracks()[0]?.addEventListener("ended", () => {
+        if (mediaStreamRef.current !== stream) return;
+        void teardownSource();
+        setStatus("stopped");
+      });
 
-    // Create sourceNode from the context
-    const src = ctx.createMediaStreamSource(stream);
-    
-    // buildGraphWithNode will use src.context to create all other nodes, ensuring they match
-    await buildGraphWithNode(src);
-  }, [buildGraphWithNode, ensureContext, selectedDeviceId, teardownSource]);
+      const ctx = await ensureContext();
+      await buildGraphWithNode(ctx.createMediaStreamSource(stream));
 
-  // keep gains in sync
-  useEffect(() => {
-    const g = analysisGainRef.current;
-    if (g) g.gain.value = analysisGainUI;
-  }, [analysisGainUI]);
-  
+      // Reset timestamp to prevent a huge dt jump, AGC spikes and state jumps
+      lastTsRef.current = performance.now();
+      isRunningRef.current = true;
+      uiSpectrumFadeTargetRef.current = 1;
+      uiFadeRef.current = 1;
+      if (uiFadeRafRef.current != null) {
+        cancelAnimationFrame(uiFadeRafRef.current);
+        uiFadeRafRef.current = null;
+      }
+      onPlayState?.(true);
+      rafRef.current = requestAnimationFrame(tickRef.current);
+
+      // Some browsers hold sound back until the first press. Not awaited: it may never settle.
+      const syncStatus = () => {
+        if (!isStale() && isRunningRef.current) setStatus(ctx.state === "running" ? "running" : "waiting");
+      };
+      ctx.onstatechange = syncStatus;
+      void ctx.resume().catch(() => {});
+      syncStatus();
+    } catch (e) {
+      if (isStale()) return;
+      const name = e instanceof DOMException ? e.name : "";
+      if (process.env.NODE_ENV !== "production") console.warn("[AudioController] start", e);
+      setStatus(name === "NotAllowedError" || name === "SecurityError" ? "blocked" : name === "NotFoundError" ? "missing" : "stopped");
+    }
+  }, [buildGraphWithNode, ensureContext, onPlayState, teardownSource]);
+
   // Update lightInputTrimGain when tuning changes
   useEffect(() => {
     const g = lightInputTrimGainRef.current;
@@ -881,7 +897,7 @@ const onsetPulseRef = useRef({
     const SPECTRUM_FPS = 30;
     if (now - lastSpectrumDrawRef.current >= 1000 / SPECTRUM_FPS) {
       lastSpectrumDrawRef.current = now;
-      if (selectedDeviceIdRef.current !== "worldData") {
+      if (sourceRef.current !== "world") {
         lastSpectrumSampleRateRef.current = ctx.sampleRate;
         lastSpectrumFftSizeRef.current = analyserHot.fftSize;
         drawSpectrum(freqHot, ctx.sampleRate, analyserHot.fftSize, uiSpectrumFadeRef.current);
@@ -902,6 +918,12 @@ const onsetPulseRef = useRef({
     // They should visibly change when analysisGain changes
     const rmsRawHot = computeRMS(timeHot);
     const envRawHot = computeEnvelope(timeHot);
+
+    // Automatic input gain: measured after the gain node, so divide it out first
+    const gainNode = analysisGainRef.current;
+    if (gainNode && isRunningRef.current) {
+      gainNode.gain.value = updateInputGain(inputGainRef.current, rmsRawHot / Math.max(1e-3, gainNode.gain.value), dt);
+    }
     const zcrRawHot = computeZCR(timeHot);
 
     // HOT RMS: Use normalization with headroom to preserve dynamic range
@@ -1132,7 +1154,7 @@ const onsetPulseRef = useRef({
     if (DEBUG_AUDIO && isRunningRef.current && now - lastDebugLogRef.current >= 500) {
       lastDebugLogRef.current = now;
       const hot = featStateRef.current;
-      console.log(`[AUDIO] gain=${analysisGainUI.toFixed(2)} | HOT: rms=${hot.rms.toFixed(3)} flux=${hot.flux.toFixed(3)} | LIGHT: rms=${rawLighting?.rmsRaw.toFixed(3) ?? 'N/A'} flux=${rawLighting?.fluxRaw.toFixed(3) ?? 'N/A'} agcGain=${lightAgcGainCurrentRef.current.toFixed(2)}`);
+      console.log(`[AUDIO] gain=${inputGainRef.current.gain.toFixed(2)} | HOT: rms=${hot.rms.toFixed(3)} flux=${hot.flux.toFixed(3)} | LIGHT: rms=${rawLighting?.rmsRaw.toFixed(3) ?? 'N/A'} flux=${rawLighting?.fluxRaw.toFixed(3) ?? 'N/A'} agcGain=${lightAgcGainCurrentRef.current.toFixed(2)}`);
     }
 
     // Call onFeatures with hot features (for parameters/avatar), lighting features (for lighting only), and AI features (for slow macro control)
@@ -1141,187 +1163,88 @@ const onsetPulseRef = useRef({
     // Pipeline B (lighting): rawLighting features from analyserLight (after inputTrim + AGC)
     // Slow AI Brain: aiFeaturesRef.current (updated every updateIntervalMs)
     if (isRunningRef.current) {
-      if (selectedDeviceIdRef.current !== "worldData") {
-        onFeaturesRef.current?.(featStateRef.current, analysisGainUI, undefined, rawLighting);
+      if (sourceRef.current !== "world") {
+        onFeaturesRef.current?.(featStateRef.current, inputGainRef.current.gain, undefined, rawLighting);
       } else {
         // World Data: send lighting-only (raw + f for LOW/MID/HIGH) – parent will skip params/avatar/triggers
-        onFeaturesRef.current?.(featStateRef.current, analysisGainUI, undefined, rawLighting, aiFeaturesRef.current ?? undefined);
+        onFeaturesRef.current?.(featStateRef.current, inputGainRef.current.gain, undefined, rawLighting, aiFeaturesRef.current ?? undefined);
       }
     }
 
 
     rafRef.current = requestAnimationFrame(tick);
-  }, [bands, analyserCfg, computeBandEnergy, computeCentroidSpread, computeSpectralFlux, drawSpectrum]);
+  }, [DEBUG_AUDIO, bands, computeBandEnergy, computeCentroidSpread, computeSpectralFlatness, computeSpectralFlux, drawSpectrum]);
 
-  const startingRef = useRef(false);
-  const start = useCallback(async () => {
-    // A second click while the browser asks for microphone access must not build a second graph
-    if (startingRef.current) return;
-    startingRef.current = true;
-    try {
-      await startMic(); // tears down any previous source first
-
-      // Reset timestamp to prevent huge dt jump when resuming after tab was hidden
-      // This prevents AGC gain spikes and state jumps
-      lastTsRef.current = performance.now();
-      isRunningRef.current = true;
-      uiSpectrumFadeTargetRef.current = 1;
-      uiFadeRef.current = 1;
-      if (uiFadeRafRef.current != null) {
-        cancelAnimationFrame(uiFadeRafRef.current);
-        uiFadeRafRef.current = null;
-      }
-      setRunning(true);
-      onPlayState?.(true);
-
-      rafRef.current = requestAnimationFrame(tick);
-
-      await refreshDevices();
-    } catch (e: any) {
-      console.error(e);
-      alert(e?.message ?? String(e));
-    } finally {
-      startingRef.current = false;
-    }
-  }, [onPlayState, refreshDevices, startMic, tick]);
-
-  const stop = useCallback(async () => {
-    await teardownSource();
-  }, [teardownSource]);
-
-  // Unmount: single cleanup flow – teardownSource() does all node disconnect + ref nulling; we only close context here
+  const tickRef = useRef(tick);
   useEffect(() => {
+    tickRef.current = tick;
+  }, [tick]);
+
+  // Sound is on from the start. Unmount releases the microphone and closes the context.
+  useEffect(() => {
+    void start();
     return () => {
-      teardownSource();
-      try {
-        ctxRef.current?.close();
-      } catch (e) {
-        if (process.env.NODE_ENV !== "production") console.warn("[AudioController] unmount ctx.close", e);
-      }
+      sessionRef.current++;
+      void teardownSource();
+      if (uiFadeRafRef.current != null) cancelAnimationFrame(uiFadeRafRef.current);
+      uiFadeRafRef.current = null;
+      ctxRef.current?.close().catch(() => {});
       ctxRef.current = null;
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  }, [start, teardownSource]);
 
+  // First press anywhere wakes sound that the browser held back
+  useEffect(() => {
+    if (status !== "waiting") return;
+    const wake = () => void ctxRef.current?.resume().catch(() => {});
+    window.addEventListener("pointerdown", wake);
+    window.addEventListener("keydown", wake);
+    return () => {
+      window.removeEventListener("pointerdown", wake);
+      window.removeEventListener("keydown", wake);
+    };
+  }, [status]);
 
-  const deviceOptions = useMemo(() => {
-    return devices.map((d) => ({
-      id: d.deviceId,
-      label: d.label || `Audio Input (${d.deviceId.slice(0, 6)}…)`,
-    }));
-  }, [devices]);
+  // Phones stop the microphone when the page is in the background; a new input may also be plugged in
+  useEffect(() => {
+    if (status !== "stopped" && status !== "missing") return;
+    const retry = () => {
+      if (document.visibilityState === "visible") void start();
+    };
+    document.addEventListener("visibilitychange", retry);
+    navigator.mediaDevices?.addEventListener?.("devicechange", retry);
+    return () => {
+      document.removeEventListener("visibilitychange", retry);
+      navigator.mediaDevices?.removeEventListener?.("devicechange", retry);
+    };
+  }, [status, start]);
 
-  const selectedLabel =
-    selectedDeviceId === "worldData"
-      ? "World Data"
-      : deviceOptions.find((d) => d.id === selectedDeviceId)?.label ?? selectedDeviceId;
-
+  const world = source === "world";
   return (
-    <div style={{ display: "grid", gap: 6, paddingTop: 8, paddingBottom: 8, paddingLeft: 10, paddingRight: 10 }}>
-      <div style={{ fontWeight: 200, fontSize: 13, textAlign: "center", opacity: 0.9, marginBottom: 2, flexShrink: 0, color: "rgba(224, 224, 224, 1)" }}>
-        {selectedLabel}
-      </div>
-
-      {/* Spectrum: waveform always; World Data = DebugPanel inside this container only */}
-      <div
-        ref={spectrumWrapRef}
-        className="ui-waveform"
-        style={{
-          height: 160,
-          borderRadius: "var(--ui-radius, 12px)",
-          border: "1px solid var(--wf-border, rgba(255,255,255,0.10))",
-          background: "var(--wf-bg, rgba(255,255,255,0.03))",
-          overflow: "hidden",
-          position: "relative",
-        }}
-      >
-        <canvas ref={spectrumCanvasRef} style={{ width: "100%", height: "100%", display: "block" }} />
-        {selectedDeviceId === "worldData" && (
-          <div style={{ position: "absolute", inset: 0, overflow: "auto" }}>
-            <DebugPanel docked getParameterValues={getWorldParameterValues} />
-          </div>
+    <section className="panel inputPanel" aria-label="Input">
+      <h2>
+        <button
+          type="button"
+          className="sourceSwitch"
+          title={world ? "Switch to audio" : "Switch to world data"}
+          onClick={() => onSourceChange(world ? "audio" : "world")}
+        >
+          <span className={world ? "" : "isOn"}>Audio</span>
+          <span className={world ? "isOn" : ""}>World data</span>
+        </button>
+      </h2>
+      <div ref={spectrumWrapRef} className="inputView">
+        <canvas ref={spectrumCanvasRef} hidden={world} />
+        {world && <WorldDataList getValues={getWorldParameterValues} />}
+        {!world && status !== "running" && (
+          <button type="button" className="inputStatus" onClick={() => void (status === "waiting" ? ctxRef.current?.resume() : start())}>
+            {STATUS_TEXT[status]}
+          </button>
         )}
       </div>
-
-      <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-        <div className="audio-controls-row" style={{ display: "flex", gap: 6, alignItems: "center", flexWrap: "nowrap" }}>
-          <button
-            type="button"
-            disabled={false}
-            onClick={async () => {
-              if (running) await stop();
-              else await start();
-            }}
-            style={{
-              padding: "5px 10px",
-              borderRadius: 10,
-              border: "1px solid rgba(255,78,66,0.3)",
-              background: "rgba(255,78,66,0.8)",
-              color: "white",
-              cursor: "pointer",
-              fontFamily: "monospace",
-              fontSize: 12,
-              minWidth: 90,
-              flexShrink: 0,
-              pointerEvents: "auto",
-            }}
-          >
-            {running ? "Stop" : "Start"}
-          </button>
-
-          <div style={{ display: "flex", gap: 8, alignItems: "center", flexShrink: 0, marginLeft: "auto" }}>
-            <div style={{ fontFamily: "monospace", fontSize: 10, opacity: 0.7 }}>INPUT</div>
-            <div style={{ minWidth: 200, flexShrink: 0 }}>
-              <select
-                value={selectedDeviceId}
-                onChange={(e) => {
-                  const id = e.target.value;
-                  setSelectedDeviceId(id);
-                  onInputChange?.(id);
-                }}
-                disabled={running}
-                style={{
-                  width: "100%",
-                  padding: "5px 8px",
-                  borderRadius: 10,
-                  border: "1px solid rgba(255,255,255,0.14)",
-                  background: "rgba(255,255,255,0.06)",
-                  color: "white",
-                  fontFamily: "monospace",
-                  fontSize: 12,
-                  outline: "none",
-                }}
-              >
-                <option value="worldData">World Data</option>
-                {deviceOptions.map((d) => (
-                  <option key={d.id} value={d.id}>
-                    {d.label}
-                  </option>
-                ))}
-              </select>
-            </div>
-          </div>
-        </div>
-
-        <div className="audio-gain-controls" style={{ display: "grid", gap: 4, minWidth: 220 }}>
-          <input
-            type="range"
-            min={0}
-            max={12}
-            step={0.05}
-            value={analysisGainUI}
-            onChange={(e) => setAnalysisGainUI(Number(e.target.value))}
-            style={{ width: "100%", accentColor: "rgb(255,78,66)" }}
-          />
-          <div style={{ display: "flex", justifyContent: "space-between", fontFamily: "monospace", fontSize: 10, opacity: 0.7 }}>
-            <span>analysis gain</span>
-            <span>{analysisGainUI.toFixed(2)}</span>
-          </div>
-        </div>
-      </div>
-    </div>
+    </section>
   );
 }
 
-// Memoized: the page mounts this several times, and its props are stable
+// Memoized: its props are stable, and the page around it renders on every random/loop step
 export default memo(AudioController);

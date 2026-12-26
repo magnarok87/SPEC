@@ -23,10 +23,10 @@ export const FEMALE_AVATAR_PROFILE: AvatarProfile = {
     { key: "Chest", label: "Chest", default: 0, excludeFromAudioOptions: true },
     { key: "Butt", label: "Butt", default: 0, excludeFromAudioOptions: true },
     { key: "Fitness", label: "Fitness", default: 0, excludeFromAudioOptions: true },
-    { key: "Devil", label: "Devil", default: 0, excludeFromAudioOptions: true },
-    { key: "Alien", label: "Alien", default: 0, excludeFromAudioOptions: true },
+    { key: "Devil", label: "Devil", default: 0, excludeFromAudioOptions: true, hidden: true },
+    { key: "Alien", label: "Alien", default: 0, excludeFromAudioOptions: true, hidden: true },
     { key: "Fat", label: "Fat", default: 0, excludeFromAudioOptions: true },
-    { key: "Male", label: "Male", default: 0, excludeFromAudioOptions: true },
+    { key: "Male", label: "Male", default: 0, excludeFromAudioOptions: true, hidden: true },
   ],
 
   defaultRouting: { low: ["butt"], mid: ["tits"], high: ["mouth"] },

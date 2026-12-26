@@ -23,6 +23,8 @@ export type MorphUIControl = {
   default?: number;
   /** Om den skal skjules fra audio-route listen */
   excludeFromAudioOptions?: boolean;
+  /** Ikke vis spaken i UI; morphen holdes på default */
+  hidden?: boolean;
 };
 
 export type AvatarProfile = {

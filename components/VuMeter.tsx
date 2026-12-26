@@ -43,7 +43,7 @@ const needleAngle = (val: number): number => valueToAngle(val) + NEEDLE_OFFSET_D
 export default function VuMeter({ label, valueRef, isIntensity = false, active = true }: VuMeterProps) {
   // The needle moves every frame, so it is written straight to the DOM instead of React state
   const needleRef = useRef<SVGGElement | null>(null);
-  const numberRef = useRef<HTMLDivElement | null>(null);
+  const numberRef = useRef<HTMLSpanElement | null>(null);
   const needleValueRef = useRef(0);
   const needleVelocityRef = useRef(0);
   const lastUpdateRef = useRef<number>(0);
@@ -162,9 +162,9 @@ export default function VuMeter({ label, valueRef, isIntensity = false, active =
   const allMarks = [...majorMarks, ...minorMarks].sort((a, b) => a - b);
 
   const size = 160; // Overall meter size
-  const height = size * 0.65;
+  const height = 88;
   const centerX = size / 2;
-  const centerY = height * 0.75; // Position center dot lower (above label)
+  const centerY = 78; // the text sits below the hub, clear of the needle
   const radius = size * 0.35; // Arc radius
 
   // Needle length: must stay inside arc bounds
@@ -251,22 +251,11 @@ export default function VuMeter({ label, valueRef, isIntensity = false, active =
       style={{
         position: "relative",
         width: size,
-        height: height,
         display: "flex",
         flexDirection: "column",
         alignItems: "center",
       }}
     >
-      {/* Deep dark background matching SPEC canvas */}
-      <div
-        style={{
-          position: "absolute",
-          inset: 0,
-          background: "var(--vu-bg, #07070a)",
-          borderRadius: 4,
-        }}
-      />
-
       {/* SVG for meter scale and needle */}
       <svg
         width={size}
@@ -410,46 +399,8 @@ export default function VuMeter({ label, valueRef, isIntensity = false, active =
         </g>
       </svg>
 
-      {/* Label and live value display */}
-      <div
-        style={{
-          position: "absolute",
-          bottom: 6,
-          left: "50%",
-          transform: "translateX(-50%)",
-          display: "flex",
-          flexDirection: "column",
-          alignItems: "center",
-          gap: 2,
-        }}
-      >
-        <div
-          className="vu-meter-label"
-          style={{
-            fontSize: 14,
-            fontWeight: 200,
-            fontFamily: "monospace",
-            color: themeColors.label,
-            textTransform: "uppercase",
-            letterSpacing: 2,
-            textRendering: "geometricPrecision",
-          }}
-        >
-          {label}
-        </div>
-        {/* Live value display (0-100 integer) */}
-        <div
-          ref={numberRef}
-          style={{
-            fontSize: 14,
-            fontWeight: 600,
-            fontFamily: "monospace",
-            color: themeColors.value,
-            textRendering: "geometricPrecision",
-          }}
-        >
-          0
-        </div>
+      <div className="meterText">
+        {label} <span ref={numberRef}>0</span>
       </div>
     </div>
   );

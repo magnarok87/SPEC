@@ -1,1983 +1,774 @@
-/* Global full-height support for full-screen canvas */
-html, body, #__next {
-  margin: 0;
-  padding: 0;
-  width: 100%;
-  height: 100%;
-  background: #000000 !important;
-  font-family: var(--font-inter), -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif, "Apple Color Emoji", "Segoe UI Emoji", "Segoe UI Symbol";
-}
-
-/* Ensure all root elements have black background to prevent white flash */
-html {
-  background: #000000 !important;
-}
-
-body {
-  background: #000000 !important;
-}
-
-#__next {
-  background: #000000 !important;
-}
-
 /* ==========================================================================
-   UI Style system (themes) - driven by CSS variables
+   SPEC interface
+   One set of panels. Desktop shows them all around the avatar; phones and
+   portrait tablets show one tab at a time (see "Phone layout" at the end).
    ========================================================================== */
 
-body.ui-style-base {
-  --ui-bg: #07070a;
-  /* Two-layer material system */
-  --panel-bg: rgba(255, 255, 255, 0.03); /* Outer card: translucent */
-  --panel-blur: 10px; /* Outer card blur */
-  --surface-bg: rgba(0, 0, 0, 0.25); /* Inner surface: darker, less transparent */
-  --surface-blur: 0px; /* Inner: no blur */
-  --plot-bg: rgba(0, 0, 0, 0.28); /* Waveform/plot area: translucent */
-  --plot-blur: 0px; /* Plot: no blur */
-  /* Legacy aliases for compatibility */
-  --ui-panel-bg: var(--panel-bg);
-  --ui-panel-bg-2: rgba(255, 255, 255, 0.05);
-  --ui-text: white;
-  --ui-muted: rgba(255, 255, 255, 0.75);
-  --ui-muted-2: rgba(255, 255, 255, 0.85);
-  --ui-accent: rgb(255, 78, 66);
-  --ui-accent-rgba: rgba(255, 78, 66, 0.95);
-  --ui-border: rgba(255, 255, 255, 0.10);
-  --ui-border-2: rgba(255, 255, 255, 0.15);
-  --ui-border-3: rgba(255, 255, 255, 0.08);
-  --ui-shadow: 0 10px 30px rgba(0, 0, 0, 0.25);
-  --ui-radius: 12px;
-  --ui-radius-sm: 10px;
-  --ui-radius-xs: 4px;
-  --ui-gap: 12px;
-  
-  /* Typography: Modern clean sans-serif */
-  --ui-font-family: var(--font-inter), -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
-  --ui-font-weight-base: 400;
-  --ui-font-weight-heading: 700;
-  --ui-letter-spacing-base: 0em;
-  --ui-letter-spacing-heading: 0.02em;
-  --ui-text-transform: none;
-  --ui-font-size-heading: 1em;
-  --ui-line-height-base: 1.5;
-  --ui-line-height-heading: 1.3;
-  --ui-text-shadow: none;
-  --ui-chromatic-aberration: 0.75px 0 0 rgba(255, 0, 0, 0.6), -0.75px 0 0 rgba(0, 255, 255, 0.6);
-  
-  /* Waveform: Clean modern minimal (uses plot-bg variable) */
-  --wf-bg: var(--plot-bg);
-  --wf-border: rgba(255, 255, 255, 0.08);
-  --wf-line-color: rgba(255, 78, 66, 0.92);
-  --wf-bar-color: rgba(255, 78, 66, 0.95);
-  --wf-grid-color: rgba(255, 255, 255, 0.06);
-  --wf-line-thickness: 1;
-  --wf-bar-thickness: 1;
-  --wf-opacity: 1;
-  --wf-blur: 0;
-  --wf-contrast: 1;
-  --wf-brightness: 1;
-  --wf-image-rendering: auto;
-  --wf-grid-visible: 1;
-  
-  /* VU Meter: Professional analog */
-  --vu-bg: #07070a;
-  --vu-arc-color-0: rgba(200, 160, 100, 0.4);
-  --vu-arc-color-50: rgba(240, 235, 220, 0.6);
-  --vu-arc-color-100: rgba(255, 120, 80, 0.6);
-  --vu-needle-color: rgba(255, 240, 220, 0.95);
-  --vu-needle-glow: rgba(255, 240, 220, 0.3);
-  --vu-label-color: rgba(200, 190, 175, 0.6);
-  --vu-value-color: rgba(240, 235, 220, 0.8);
-  --vu-tick-color-major: rgba(240, 235, 220, 0.5);
-  --vu-tick-color-minor: rgba(200, 180, 150, 0.3);
-  
-  /* Toggle/Checkbox colors */
-  --toggle-accent: rgb(255, 78, 66);
-  --toggle-accent-checked: rgb(255, 78, 66);
-  --toggle-bg: rgba(255, 255, 255, 0.03);
-  --toggle-bg-checked: rgba(255, 78, 66, 0.16);
-  --toggle-border: rgba(255, 255, 255, 0.10);
-  --toggle-border-checked: rgba(255, 78, 66, 0.3);
-  --toggle-text: rgba(255, 255, 255, 0.75);
-  --toggle-text-checked: rgba(255, 255, 255, 0.9);
-}
-
-/* BASE: Waveform styling - clean modern minimal */
-body.ui-style-base .ui-waveform,
-body.ui-style-base .ui-waveform canvas,
-body.ui-style-base .ui-waveform-param,
-body.ui-style-base .ui-waveform-param canvas {
-  image-rendering: var(--wf-image-rendering) !important;
-  filter: contrast(var(--wf-contrast)) brightness(var(--wf-brightness)) !important;
-  opacity: var(--wf-opacity) !important;
-}
-
-/* BASE: Two-layer material system - outer panels (translucent + blur) */
-body.ui-style-base .uiTopLeft > div > div > div > div,
-body.ui-style-base .uiRight > div > div > div > div,
-body.ui-style-base .uiTopCenter > div,
-body.ui-style-base .uiBottomCenter > div > div {
-  background: var(--panel-bg) !important;
-  backdrop-filter: blur(var(--panel-blur)) !important;
-  -webkit-backdrop-filter: blur(var(--panel-blur)) !important;
-}
-
-/* BASE: Inner surfaces (darker, no blur) - override inline styles */
-body.ui-style-base .param-feature-item,
-body.ui-style-base [style*="background: rgba(0,0,0,0.25)"] {
-  background: var(--surface-bg) !important;
-  backdrop-filter: none !important;
-  -webkit-backdrop-filter: none !important;
-}
-
-/* BASE: Remove blur from nested elements inside cards (override inline styles) */
-body.ui-style-base .uiTopLeft > div > div > div > div [style*="backdropFilter"],
-body.ui-style-base .uiTopLeft > div > div > div > div [style*="backdrop-filter"],
-body.ui-style-base .uiRight > div > div > div > div [style*="backdropFilter"],
-body.ui-style-base .uiRight > div > div > div > div [style*="backdrop-filter"],
-body.ui-style-base .uiTopCenter > div [style*="backdropFilter"],
-body.ui-style-base .uiTopCenter > div [style*="backdrop-filter"],
-body.ui-style-base .uiBottomCenter > div > div [style*="backdropFilter"],
-body.ui-style-base .uiBottomCenter > div > div [style*="backdrop-filter"] {
-  backdrop-filter: none !important;
-  -webkit-backdrop-filter: none !important;
-}
-
-/* BASE: Waveform plot area (translucent, no blur) */
-body.ui-style-base .ui-waveform {
-  background: var(--plot-bg) !important;
-  backdrop-filter: none !important;
-  -webkit-backdrop-filter: none !important;
-}
-
-/* BASE: VU Meter styling - professional analog */
-body.ui-style-base .ui-vu-meter {
-  /* Colors read from variables automatically */
-}
-
-/* BASE: VU Meter - chromatic aberration at 50% */
-body.ui-style-base .ui-vu-meter,
-body.ui-style-base .ui-vu-meter * {
-  text-shadow: var(--ui-text-shadow), 0.75px 0 0 rgba(255, 0, 0, 0.3), -0.75px 0 0 rgba(0, 255, 255, 0.3) !important;
-}
-
-/* BASE: Toggle/Checkbox styling */
-body.ui-style-base input[type="checkbox"].ui-toggle,
-body.ui-style-base input[type="checkbox"] {
-  accent-color: var(--toggle-accent) !important;
-}
-
-/* BASE: Label background when checkbox is checked */
-body.ui-style-base label:has(input[type="checkbox"].ui-toggle:checked) {
-  background: var(--toggle-bg-checked) !important;
-  border-color: var(--toggle-border-checked) !important;
-}
-
-/* BASE: Range input track - fill entire width */
-body.ui-style-base input[type="range"] {
-  -webkit-appearance: none !important;
-  appearance: none !important;
-  width: 100% !important;
-  height: 18px !important;
-  margin: 0 !important;
-  padding: 0 !important;
-  background: transparent !important;
-  outline: none !important;
-  box-sizing: border-box !important;
-  border: none !important;
-}
-
-body.ui-style-base input[type="range"]::-webkit-slider-runnable-track {
-  width: 100% !important;
-  height: 18px !important;
-  background: rgba(255, 255, 255, 0.1) !important;
-  border-radius: 9px !important;
-  cursor: pointer !important;
-  margin: 0 !important;
-  padding: 0 !important;
-  border: none !important;
-}
-
-body.ui-style-base input[type="range"]::-webkit-slider-thumb {
-  -webkit-appearance: none !important;
-  appearance: none !important;
-  width: 18px !important;
-  height: 18px !important;
-  background: rgb(255, 78, 66) !important;
-  border-radius: 50% !important;
-  cursor: pointer !important;
-  margin-top: 0 !important;
-  border: none !important;
-}
-
-body.ui-style-base input[type="range"]::-moz-range-track {
-  width: 100% !important;
-  height: 18px !important;
-  background: rgba(255, 255, 255, 0.1) !important;
-  border-radius: 9px !important;
-  cursor: pointer !important;
-  border: none !important;
-  margin: 0 !important;
-  padding: 0 !important;
-}
-
-body.ui-style-base input[type="range"]::-moz-range-thumb {
-  width: 18px !important;
-  height: 18px !important;
-  background: rgb(255, 78, 66) !important;
-  border-radius: 50% !important;
-  cursor: pointer !important;
-  border: none !important;
-}
-
-/* FUTURE style - aviation instrumentation / technical dossier aesthetic */
-body.ui-style-future {
-  /* Color palette: monochrome instrument panel */
-  --ui-bg: #0a0a0a; /* Near-black background */
-  /* Two-layer material system */
-  --panel-bg: rgba(220, 220, 220, 0.04); /* Outer card: translucent */
-  --panel-blur: 0px; /* FUTURE: no blur (matte screen) */
-  --surface-bg: rgba(0, 0, 0, 0.3); /* Inner surface: darker, less transparent */
-  --surface-blur: 0px; /* Inner: no blur */
-  --plot-bg: rgba(5, 5, 8, 0.4); /* Waveform/plot area: translucent */
-  --plot-blur: 0px; /* Plot: no blur */
-  /* Legacy aliases for compatibility */
-  --ui-panel-bg: var(--panel-bg);
-  --ui-panel-bg-2: rgba(220, 220, 220, 0.06);
-  --ui-panel-inset: var(--surface-bg); /* Inset uses surface bg */
-  --ui-text: #e0e0e0; /* Off-white text */
-  --ui-muted: rgba(180, 180, 180, 0.6); /* Dimmed text */
-  --ui-muted-2: rgba(200, 200, 200, 0.7); /* Slightly brighter muted */
-  --ui-accent: rgba(220, 220, 220, 0.9); /* Subtle accent for active states */
-  --ui-accent-rgba: rgba(220, 220, 220, 0.9);
-  --ui-border: rgba(80, 80, 80, 0.3); /* Subtle hairline */
-  --ui-border-2: rgba(100, 100, 100, 0.4); /* Medium divider */
-  --ui-border-3: rgba(60, 60, 60, 0.25); /* Subtle separator */
-  --ui-border-section: rgba(120, 120, 120, 0.2); /* Section divider */
-  --ui-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.5), 0 0 0 1px rgba(60, 60, 60, 0.2);
-  --ui-shadow-inset: inset 0 1px 3px rgba(0, 0, 0, 0.6);
-  --ui-radius: 0px; /* Hard corners */
-  --ui-radius-sm: 0px;
-  --ui-radius-xs: 0px;
-  --ui-gap: 8px;
-  
-  /* Typography: Technical condensed stack */
-  --ui-font-family: "Arial Narrow", "Helvetica Condensed", "Roboto Condensed", "Frutiger", "DIN Condensed", Arial, sans-serif !important;
-  --ui-font-family-numeric: "Courier New", "Consolas", "Monaco", "Lucida Console", monospace !important;
-  --ui-font-weight-base: 400;
-  --ui-font-weight-heading: 600;
-  --ui-font-weight-value: 700;
-  --ui-letter-spacing-base: 0.02em;
-  --ui-letter-spacing-heading: 0.08em; /* Wide for section titles */
-  --ui-letter-spacing-label: 0.04em; /* Medium for parameter labels */
-  --ui-letter-spacing-value: 0em; /* Tight for values */
-  --ui-text-transform: uppercase;
-  --ui-font-size-section: 0.7em; /* Small section titles */
-  --ui-font-size-label: 0.75em; /* Parameter labels */
-  --ui-font-size-value: 1em; /* Values - largest */
-  --ui-font-size-heading: 0.85em; /* Card titles */
-  --ui-line-height-base: 1.4;
-  --ui-line-height-compact: 1.2; /* Tight for label/value rows */
-  --ui-text-shadow: none;
-  /* Glow */
-  --ui-text-glow: 0 0 10px rgba(220, 220, 220, 0.25), 0 0 4px rgba(220, 220, 220, 0.15);
-  /* Chromatic aberration */
-  --ui-chromatic-aberration: 0.75px 0 0 rgba(255, 0, 0, 0.6), -0.75px 0 0 rgba(0, 255, 255, 0.6);
-  --ui-border-glow: 0 0 12px rgba(220, 220, 220, 0.03), 0 0 4px rgba(220, 220, 220, 0.02);
-  --ui-slider-glow: 0 0 10px rgba(220, 220, 220, 0.1), 0 0 4px rgba(220, 220, 220, 0.05);
-  
-  /* Waveform: Telemetry window (uses plot-bg variable) */
-  --wf-bg: var(--plot-bg);
-  --wf-border: rgba(100, 100, 100, 0.25); /* Subtle plot frame */
-  --wf-line-color: rgba(220, 220, 220, 0.9); /* Bright telemetry line */
-  --wf-bar-color: rgba(220, 220, 220, 0.85);
-  --wf-grid-color: rgba(80, 80, 80, 0.15); /* Faint grid */
-  --wf-line-thickness: 1.5; /* Thicker line */
-  --wf-bar-thickness: 1;
-  --wf-opacity: 1;
-  --wf-blur: 0;
-  --wf-contrast: 1.1;
-  --wf-brightness: 1;
-  --wf-image-rendering: crisp-edges;
-  --wf-grid-visible: 1; /* Visible grid */
-  
-  /* VU Meter: Instrument gauge */
-  --vu-bg: rgba(15, 15, 18, 0.95);
-  --vu-arc-color-0: rgba(120, 120, 120, 0.4);
-  --vu-arc-color-50: rgba(180, 180, 180, 0.6);
-  --vu-arc-color-100: rgba(220, 220, 220, 0.8);
-  --vu-needle-color: rgba(240, 240, 240, 0.95);
-  --vu-needle-glow: rgba(220, 220, 220, 0.2);
-  --vu-label-color: rgba(160, 160, 160, 0.7);
-  --vu-value-color: rgba(220, 220, 220, 0.9);
-  --vu-tick-color-major: rgba(180, 180, 180, 0.5);
-  --vu-tick-color-minor: rgba(120, 120, 120, 0.3);
-  
-  /* Toggle/Checkbox colors - monochrome instrument */
-  --toggle-accent: rgba(220, 220, 220, 0.9);
-  --toggle-accent-checked: rgba(220, 220, 220, 0.9);
-  --toggle-bg: rgba(220, 220, 220, 0.03);
-  --toggle-bg-checked: rgba(180, 180, 180, 0.08);
-  --toggle-border: rgba(100, 100, 100, 0.4);
-  --toggle-border-checked: rgba(180, 180, 180, 0.5);
-  --toggle-text: rgba(180, 180, 180, 0.6);
-  --toggle-text-checked: rgba(220, 220, 220, 0.9);
-  
-  /* Apply base typography */
-  font-family: var(--ui-font-family) !important;
-  letter-spacing: var(--ui-letter-spacing-base);
-  line-height: var(--ui-line-height-base);
-  -webkit-font-smoothing: antialiased;
-  -moz-osx-font-smoothing: grayscale;
-  text-rendering: optimizeLegibility;
-  text-shadow: var(--ui-text-shadow), var(--ui-chromatic-aberration);
-}
-
-/* FUTURE: Text glow + chromatic aberration - set on body only (inherited) to avoid 30fps/compositor cost from body * */
-body.ui-style-future {
-  text-shadow: var(--ui-text-glow), var(--ui-chromatic-aberration) !important;
-}
-
-/* FUTURE: Technical font on all elements */
-/* Exclude Canvas Only button from this rule */
-body.ui-style-future *:not(.canvas-only-button),
-body.ui-style-future *:not(.canvas-only-button)::before,
-body.ui-style-future *:not(.canvas-only-button)::after {
-  font-family: var(--ui-font-family) !important;
-  letter-spacing: var(--ui-letter-spacing-base) !important;
-  line-height: var(--ui-line-height-base) !important;
-}
-
-/* FUTURE: Typography Hierarchy - Section Titles / Card Titles */
-body.ui-style-future [style*="fontWeight: 700"],
-body.ui-style-future [style*="font-weight: 700"],
-body.ui-style-future h1,
-body.ui-style-future h2,
-body.ui-style-future h3,
-body.ui-style-future h4,
-body.ui-style-future h5,
-body.ui-style-future h6 {
-  text-transform: uppercase !important;
-  letter-spacing: var(--ui-letter-spacing-heading) !important;
-  font-size: var(--ui-font-size-section) !important;
-  font-weight: var(--ui-font-weight-heading) !important;
-  line-height: var(--ui-line-height-compact) !important;
-  color: var(--ui-muted) !important;
-  opacity: 0.7 !important;
-}
-
-/* FUTURE: Parameter Labels (uppercase, smaller, dimmer) */
-body.ui-style-future .param-label-row > div:first-child,
-body.ui-style-future .param-feature-item > div:first-child {
-  text-transform: uppercase !important;
-  letter-spacing: var(--ui-letter-spacing-label) !important;
-  font-size: var(--ui-font-size-label) !important;
-  font-weight: var(--ui-font-weight-base) !important;
-  color: var(--ui-muted) !important;
-  opacity: 0.75 !important;
-}
-
-/* FUTURE: Values / Numbers (largest, boldest, tabular) */
-body.ui-style-future [style*="fontFamily: monospace"],
-body.ui-style-future [style*="font-family: monospace"],
-body.ui-style-future code,
-body.ui-style-future .param-value,
-body.ui-style-future input[type="number"],
-body.ui-style-future input[type="text"] {
-  font-family: var(--ui-font-family-numeric) !important;
-  font-size: var(--ui-font-size-value) !important;
-  font-weight: var(--ui-font-weight-value) !important;
-  letter-spacing: var(--ui-letter-spacing-value) !important;
-  font-variant-numeric: tabular-nums !important;
-  color: var(--ui-text) !important;
-  text-transform: none !important;
-}
-
-/* FUTURE: Force hard corners everywhere (override inline border-radius) */
-body.ui-style-future *,
-body.ui-style-future *::before,
-body.ui-style-future *::after {
-  border-radius: 0 !important;
-}
-
-/* FUTURE: Remove all backdrop blur and modern effects */
-body.ui-style-future [style*="backdropFilter"],
-body.ui-style-future [style*="backdrop-filter"] {
-  backdrop-filter: none !important;
-  -webkit-backdrop-filter: none !important;
-}
-
-/* FUTURE: Two-layer material system - outer panels (translucent, no blur) */
-/* Exclude Lighting section (nth-child(4)), UI Style section (nth-child(5)), details (dropdown menus), title texts (first-child), and user-controls-compact from this rule */
-body.ui-style-future .uiTopLeft > div > div > div:not(:nth-child(4)):not(:nth-child(5)) > div:not(details):not(:first-child),
-body.ui-style-future .uiRight > div > div > div > div:not(.user-controls-compact),
-body.ui-style-future .uiRight > div > div > div > div:not(.user-controls-compact) > div,
-body.ui-style-future .uiTopCenter > div,
-body.ui-style-future .uiBottomCenter > div > div {
-  position: relative;
-  border: 1px solid var(--ui-border) !important;
-  border-radius: 0 !important;
-  box-shadow: var(--ui-shadow-inset), var(--ui-border-glow) !important;
-  background: var(--panel-bg) !important;
-  backdrop-filter: blur(var(--panel-blur)) !important;
-  -webkit-backdrop-filter: blur(var(--panel-blur)) !important;
-}
-
-/* FUTURE: Remove border from Parameters header row (first direct child of card only, not first param-feature-item) */
-body.ui-style-future .uiRight > div > div > div:first-child {
-  border: none !important;
-  background: transparent !important;
-  box-shadow: none !important;
-}
-
-/* FUTURE: Remove border from Parameters label text only (first div inside header row) */
-body.ui-style-future .uiRight > div > div > div:first-child > div:first-child {
-  border: none !important;
-  box-shadow: none !important;
-  background: transparent !important;
-}
-
-/* FUTURE: Section dividers - stronger than container borders */
-body.ui-style-future [style*="borderTop"],
-body.ui-style-future [style*="border-top"] {
-  border-top-color: var(--ui-border-section) !important;
-  border-top-width: 1px !important;
-}
-
-/* FUTURE: Inner surfaces (darker, no blur) */
-body.ui-style-future .param-feature-item {
-  background: var(--surface-bg) !important;
-  backdrop-filter: none !important;
-  -webkit-backdrop-filter: none !important;
-  box-shadow: var(--ui-border-glow) !important;
-}
-
-/* FUTURE: Remove blur from nested elements inside cards (override inline styles) */
-body.ui-style-future .uiTopLeft > div > div > div > div [style*="backdropFilter"],
-body.ui-style-future .uiTopLeft > div > div > div > div [style*="backdrop-filter"],
-body.ui-style-future .uiRight > div > div > div > div [style*="backdropFilter"],
-body.ui-style-future .uiRight > div > div > div > div [style*="backdrop-filter"],
-body.ui-style-future .uiTopCenter > div [style*="backdropFilter"],
-body.ui-style-future .uiTopCenter > div [style*="backdrop-filter"],
-body.ui-style-future .uiBottomCenter > div > div [style*="backdropFilter"],
-body.ui-style-future .uiBottomCenter > div > div [style*="backdrop-filter"] {
-  backdrop-filter: none !important;
-  -webkit-backdrop-filter: none !important;
-}
-
-/* FUTURE: Audio panel title (first child) – no border */
-body.ui-style-future .uiBottomCenter > div > div:first-child {
-  border: none !important;
-  box-shadow: none !important;
-  background: transparent !important;
-}
-
-/* FUTURE: Audio panel content (second child = AudioController grid) – no border, typography */
-body.ui-style-future .uiBottomCenter > div > div:nth-child(2) {
-  border: none !important;
-  box-shadow: none !important;
-  background: transparent !important;
-  font-weight: 200 !important;
-  font-size: 11px !important;
-  color: rgba(224, 224, 224, 1) !important;
-}
-
-/* FUTURE: Waveform plot area (translucent, no blur) */
-body.ui-style-future .ui-waveform {
-  background: var(--plot-bg) !important;
-  backdrop-filter: none !important;
-  -webkit-backdrop-filter: none !important;
-}
-
-/* FUTURE: Remove all vignette effects */
-body.ui-style-future .uiTopLeft > div > div > div > div::before,
-body.ui-style-future .uiRight > div > div > div > div::before,
-body.ui-style-future .uiTopCenter > div::before,
-body.ui-style-future .uiBottomCenter > div > div::before,
-body.ui-style-future details::before,
-body.ui-style-future details::after,
-body.ui-style-future details > div::before,
-body.ui-style-future details > div::after,
-body.ui-style-future details[open] > div::before,
-body.ui-style-future details[open] > div::after {
-  display: none !important;
-  content: none !important;
-  background: none !important;
-}
-
-/* FUTURE: Alignment - consistent line-height for label/value rows */
-body.ui-style-future .param-label-row,
-body.ui-style-future [style*="justifyContent: space-between"] {
-  line-height: var(--ui-line-height-compact) !important;
-  align-items: baseline !important;
-}
-
-/* FUTURE: Label/value alignment - ensure consistent baseline */
-body.ui-style-future .param-label-row > div,
-body.ui-style-future .param-label-row > label,
-body.ui-style-future .param-label-row > span {
-  display: inline-flex !important;
-  align-items: baseline !important;
-  vertical-align: baseline !important;
-}
-
-/* FUTURE: Input/select/button styling - instrument controls */
-/* Exclude Canvas Only button from general button styling */
-body.ui-style-future input[type="range"],
-body.ui-style-future input[type="text"],
-body.ui-style-future input[type="number"],
-body.ui-style-future select,
-body.ui-style-future button:not(.canvas-only-button) {
-  border: 1px solid var(--ui-border-2) !important;
-  border-radius: 0 !important;
-  background: var(--ui-panel-inset) !important;
-  color: var(--ui-text) !important;
-  font-family: inherit !important;
-  box-shadow: var(--ui-shadow-inset), var(--ui-border-glow) !important;
-}
-
-body.ui-style-future input[type="range"] {
-  -webkit-appearance: none !important;
-  appearance: none !important;
-  width: 100% !important;
-  height: 10px !important;
-  background: transparent !important;
-  outline: none !important;
-  accent-color: var(--ui-accent) !important;
-}
-
-body.ui-style-future input[type="range"]::-webkit-slider-runnable-track {
-  width: 100% !important;
-  height: 10px !important;
-  background: rgba(220, 220, 220, 0.15) !important;
-  border-radius: 0 !important;
-  cursor: pointer !important;
-  border: 1px solid var(--ui-border-2) !important;
-  box-shadow: var(--ui-slider-glow) !important;
-}
-
-body.ui-style-future input[type="range"]::-webkit-slider-thumb {
-  -webkit-appearance: none !important;
-  appearance: none !important;
-  width: 10px !important;
-  height: 10px !important;
-  background: var(--ui-accent) !important;
-  border-radius: 0 !important;
-  cursor: pointer !important;
-  margin-top: -1px !important;
-  border: 1px solid var(--ui-border-2) !important;
-  box-shadow: var(--ui-slider-glow) !important;
-}
-
-body.ui-style-future input[type="range"]::-moz-range-track {
-  width: 100% !important;
-  height: 10px !important;
-  background: rgba(220, 220, 220, 0.15) !important;
-  border-radius: 0 !important;
-  cursor: pointer !important;
-  border: 1px solid var(--ui-border-2) !important;
-  box-shadow: var(--ui-slider-glow) !important;
-}
-
-body.ui-style-future input[type="range"]::-moz-range-thumb {
-  width: 10px !important;
-  height: 10px !important;
-  background: var(--ui-accent) !important;
-  border-radius: 0 !important;
-  cursor: pointer !important;
-  border: 1px solid var(--ui-border-2) !important;
-  box-shadow: var(--ui-slider-glow) !important;
-}
-
-body.ui-style-future select {
-  background-color: var(--ui-panel-inset) !important;
-}
-
-body.ui-style-future button:not(.canvas-only-button) {
-  border: 1px solid var(--ui-border-2) !important;
-  background: var(--ui-panel-inset) !important;
-  color: var(--ui-text) !important;
-  box-shadow: var(--ui-shadow-inset), var(--ui-border-glow) !important;
-}
-
-body.ui-style-future button:not(.canvas-only-button):hover {
-  background: var(--ui-panel-bg-2) !important;
-  border-color: var(--ui-border-2) !important;
-}
-
-/* FUTURE: Canvas Only button - preserve all inline styles exactly */
-body.ui-style-future .canvas-only-button,
-body.ui-style-future .canvas-only-button:hover,
-body.ui-style-future .canvas-only-button:active,
-body.ui-style-future .canvas-only-button:focus {
-  border: 1px solid rgba(255, 78, 66, 0.3) !important;
-  border-radius: 0 !important;
-  background: transparent !important;
-  color: white !important;
-  font-family: monospace !important;
-  font-size: 14px !important;
-  font-weight: 600 !important;
-  box-shadow: none !important;
-  letter-spacing: normal !important;
-  line-height: normal !important;
-}
-
-body.ui-style-future .canvas-only-button:hover {
-  background: transparent !important;
-  border-color: rgba(255, 78, 66, 0.5) !important;
-}
-
-/* FUTURE: Dropdown buttons should use inline background colors but keep a subtle border */
-body.ui-style-future details div button {
-  background: unset !important;
-  border: 1px solid rgba(255, 255, 255, 0.08) !important;
-  box-shadow: unset !important;
-}
-
-/* FUTURE: Dropdown/details styling */
-body.ui-style-future details summary {
-  border: 1px solid var(--ui-border-2) !important;
-  border-radius: 0 !important;
-  background: var(--ui-panel-inset) !important;
-  color: var(--ui-text) !important;
-  font-family: inherit !important;
-  box-shadow: var(--ui-shadow-inset), var(--ui-border-glow) !important;
-}
-
-/* FUTURE: Ensure all dropdown menus have consistent background - use highest specificity */
-body.ui-style-future details[open] > div,
-body.ui-style-future details > div {
-  border: 1px solid var(--ui-border) !important;
-  border-radius: 0 !important;
-  background: var(--ui-panel-bg) !important;
-  box-shadow: var(--ui-shadow-inset), var(--ui-border-glow) !important;
-  backdrop-filter: none !important;
-  -webkit-backdrop-filter: none !important;
-  opacity: 1 !important;
-}
-
-/* FUTURE: Remove border from nested divs inside dropdown menus (button containers) */
-body.ui-style-future details[open] div[style*="display: flex"][style*="justifyContent: space-between"],
-body.ui-style-future details div[style*="display: flex"][style*="justifyContent: space-between"],
-body.ui-style-future details[open] div[style*="marginBottom: 6"],
-body.ui-style-future details div[style*="marginBottom: 6"],
-body.ui-style-future details[open] div[style*="display: flex"][style*="gap: 8"],
-body.ui-style-future details div[style*="display: flex"][style*="gap: 8"] {
-  border: none !important;
-  font-weight: 200 !important;
-}
-
-/* FUTURE: Also target dropdown containers that might be nested in wrapper divs - match any div with marginTop: 8px inside details */
-body.ui-style-future details[open] div[style*="marginTop: 8"],
-body.ui-style-future details[open] div[style*="margin-top: 8"],
-body.ui-style-future details div[style*="marginTop: 8"],
-body.ui-style-future details div[style*="margin-top: 8"],
-body.ui-style-future details[open] div[style*="padding: 10"],
-body.ui-style-future details div[style*="padding: 10"] {
-  background: var(--ui-panel-bg) !important;
-  border: 1px solid var(--ui-border) !important;
-  border-radius: 0 !important;
-  box-shadow: var(--ui-shadow-inset), var(--ui-border-glow) !important;
-  backdrop-filter: none !important;
-  -webkit-backdrop-filter: none !important;
-  opacity: 1 !important;
-}
-
-/* FUTURE: Remove border and background from section title texts in ALL sections */
-body.ui-style-future .uiTopLeft > div > div > div > div:first-child,
-body.ui-style-future .uiTopLeft > div > div > div:nth-child(1) > div:first-child,
-body.ui-style-future .uiTopLeft > div > div > div:nth-child(2) > div:first-child,
-body.ui-style-future .uiTopLeft > div > div > div:nth-child(3) > div:first-child,
-body.ui-style-future .uiTopLeft > div > div > div:nth-child(4) > div:first-child,
-body.ui-style-future .uiTopLeft > div > div > div:nth-child(5) > div:first-child {
-  border: none !important;
-  background: transparent !important;
-  box-shadow: none !important;
-}
-
-/* FUTURE: Remove border and background from slider containers only (Speed, Wiggle, Light controls) */
-body.ui-style-future .uiTopLeft > div > div > div:nth-child(3) > div:not(:first-child):not(details),
-body.ui-style-future .uiTopLeft > div > div > div:nth-child(3) > div:not(:first-child):not(details) > div,
-body.ui-style-future .uiTopLeft > div > div > div:nth-child(4) > div:not(:first-child),
-body.ui-style-future .uiTopLeft > div > div > div:nth-child(4) > div:not(:first-child) > div {
-  border: none !important;
-  background: transparent !important;
-  box-shadow: none !important;
-}
-
-/* FUTURE: Remove border and background from Lighting section wrapper and all nested divs (except dropdowns) */
-/* Keep borderTop for section dividers */
-body.ui-style-future .uiTopLeft > div > div > div:nth-child(4),
-body.ui-style-future .uiTopLeft > div > div > div:nth-child(4) > div:not(details),
-body.ui-style-future .uiTopLeft > div > div > div:nth-child(4) > div:not(details) > div,
-body.ui-style-future .uiTopLeft > div > div > div:nth-child(4) > div:not(details) > div > div {
-  border-left: none !important;
-  border-right: none !important;
-  border-bottom: none !important;
-  background: transparent !important;
-  box-shadow: none !important;
-}
-
-/* FUTURE: Remove border and background from UI Style section wrapper and all nested divs (except dropdowns) */
-/* Keep borderTop for section dividers */
-body.ui-style-future .uiTopLeft > div > div > div:nth-child(5),
-body.ui-style-future .uiTopLeft > div > div > div:nth-child(5) > div:not(details),
-body.ui-style-future .uiTopLeft > div > div > div:nth-child(5) > div:not(details) > div,
-body.ui-style-future .uiTopLeft > div > div > div:nth-child(5) > div:first-child {
-  border-left: none !important;
-  border-right: none !important;
-  border-bottom: none !important;
-  background: transparent !important;
-  box-shadow: none !important;
-}
-
-/* FUTURE: Remove border and background from user-controls-compact in right panel */
-body.ui-style-future .uiRight .user-controls-compact,
-body.ui-style-future .uiRight .user-controls-compact > div {
-  border: none !important;
-  background: transparent !important;
-  box-shadow: none !important;
-}
-
-
-/* FUTURE: Waveform styling - telemetry window */
-body.ui-style-future .ui-waveform,
-body.ui-style-future .ui-waveform canvas,
-body.ui-style-future .ui-waveform-param,
-body.ui-style-future .ui-waveform-param canvas {
-  image-rendering: var(--wf-image-rendering) !important;
-  filter: contrast(var(--wf-contrast)) brightness(var(--wf-brightness)) !important;
-  opacity: var(--wf-opacity) !important;
-  border: 1px solid var(--wf-border) !important;
-  background: var(--wf-bg) !important;
-  box-shadow: inset 0 0 0 1px rgba(60, 60, 60, 0.2) !important;
-}
-
-/* FUTURE: Remove backdrop blur */
-body.ui-style-future [style*="backdropFilter"],
-body.ui-style-future [style*="backdrop-filter"] {
-  backdrop-filter: none !important;
-  -webkit-backdrop-filter: none !important;
-}
-
-/* FUTURE: Speed display and numeric values - tabular numerals */
-body.ui-style-future [style*="fontFamily: monospace"],
-body.ui-style-future [style*="font-family: monospace"],
-body.ui-style-future code,
-body.ui-style-future input[type="number"],
-body.ui-style-future input[type="text"] {
-  font-variant-numeric: tabular-nums !important;
-}
-
-/* FUTURE: Numeric spans in monospace contexts */
-body.ui-style-future [style*="fontFamily: monospace"] span,
-body.ui-style-future [style*="font-family: monospace"] span,
-body.ui-style-future [style*="fontFamily: monospace"] div,
-body.ui-style-future [style*="font-family: monospace"] div {
-  font-variant-numeric: tabular-nums !important;
-  font-weight: var(--ui-font-weight-value) !important;
-  color: var(--ui-text) !important;
-}
-
-/* FUTURE: Animation speed label/value alignment */
-body.ui-style-future [style*="justifyContent: space-between"] {
-  align-items: baseline !important;
-}
-
-/* FUTURE: Override font-size for dropdown buttons to maintain 11px */
-body.ui-style-future details button[style*="fontFamily: monospace"],
-body.ui-style-future details button[style*="font-family: monospace"] {
-  font-size: 11px !important;
-}
-
-/* CAM preset buttons – locked size/typography in all themes and states */
-body.ui-style-future button.cam-preset-button,
-body.ui-style-future button.cam-preset-button:hover,
-body.ui-style-future button.cam-preset-button:active,
-body.ui-style-future button.cam-preset-button:focus,
-body.ui-style-retro button.cam-preset-button,
-body.ui-style-retro button.cam-preset-button:hover,
-body.ui-style-retro button.cam-preset-button:active,
-body.ui-style-retro button.cam-preset-button:focus,
-button.cam-preset-button,
-button.cam-preset-button:hover,
-button.cam-preset-button:active,
-button.cam-preset-button:focus {
-  font-family: ui-monospace, "Cascadia Code", "Source Code Pro", Menlo, Consolas, monospace !important;
-  font-size: 11px !important;
-  font-weight: 500 !important;
-  letter-spacing: normal !important;
-  line-height: normal !important;
-  text-transform: none !important;
-}
-
-button.cam-preset-button .cam-preset-button-label {
-  font-family: inherit !important;
-  font-size: 11px !important;
-  font-weight: inherit !important;
-  letter-spacing: normal !important;
-  line-height: normal !important;
-}
-
-/* CAM preset: default */
-button.cam-preset-button {
-  background-color: transparent !important;
-  color: rgba(255, 255, 255, 0.7) !important;
-}
-
-/* CAM preset: hover og aktiv – samme bakgrunn, aktiv har rød tekst */
-button.cam-preset-button:hover,
-button.cam-preset-button.cam-preset-button-active {
-  background-color: rgba(255, 255, 255, 0.06) !important;
-}
-button.cam-preset-button.cam-preset-button-active {
-  color: #ff4e42 !important;
-}
-
-/* Override tema-knapper slik at CAM aktiv/hover vises (høyere spesifisitet) */
-body.ui-style-future button.cam-preset-button,
-body.ui-style-future button.cam-preset-button:hover,
-body.ui-style-future button.cam-preset-button.cam-preset-button-active {
-  background-color: transparent !important;
-  color: rgba(255, 255, 255, 0.7) !important;
-}
-body.ui-style-future button.cam-preset-button:hover,
-body.ui-style-future button.cam-preset-button.cam-preset-button-active {
-  background-color: rgba(255, 255, 255, 0.06) !important;
-}
-body.ui-style-future button.cam-preset-button.cam-preset-button-active {
-  color: #ff4e42 !important;
-}
-
-body.ui-style-retro button.cam-preset-button,
-body.ui-style-retro button.cam-preset-button:hover,
-body.ui-style-retro button.cam-preset-button.cam-preset-button-active {
-  background-color: transparent !important;
-  color: rgba(255, 255, 255, 0.7) !important;
-}
-body.ui-style-retro button.cam-preset-button:hover,
-body.ui-style-retro button.cam-preset-button.cam-preset-button-active {
-  background-color: rgba(255, 255, 255, 0.06) !important;
-}
-body.ui-style-retro button.cam-preset-button.cam-preset-button-active {
-  color: #ff4e42 !important;
-}
-
-/* Override tema-knapper for mobil-tabbar: aktiv tab = rød som CAM */
-body.ui-style-future .mobileTabBar button.mobileTabButton,
-body.ui-style-future .mobileTabBar button.mobileTabButton:hover,
-body.ui-style-future .mobileTabBar button.mobileTabButtonActive {
-  background-color: transparent !important;
-  color: rgba(255, 255, 255, 0.7) !important;
-  border: none !important;
-  border-bottom: 2px solid transparent !important;
-  box-shadow: none !important;
-}
-body.ui-style-future .mobileTabBar button.mobileTabButton:hover,
-body.ui-style-future .mobileTabBar button.mobileTabButtonActive {
-  background-color: rgba(255, 255, 255, 0.06) !important;
-}
-body.ui-style-future .mobileTabBar button.mobileTabButtonActive,
-body.ui-style-future .mobileTabBar button.mobileTabButtonActive:hover {
-  color: #ff4e42 !important;
-  border-bottom-color: #ff4e42 !important;
-}
-
-body.ui-style-retro .mobileTabBar button.mobileTabButton,
-body.ui-style-retro .mobileTabBar button.mobileTabButton:hover,
-body.ui-style-retro .mobileTabBar button.mobileTabButtonActive {
-  background-color: transparent !important;
-  color: rgba(255, 255, 255, 0.7) !important;
-  border: none !important;
-  border-bottom: 2px solid transparent !important;
-  box-shadow: none !important;
-  text-shadow: none !important;
-}
-body.ui-style-retro .mobileTabBar button.mobileTabButton:hover,
-body.ui-style-retro .mobileTabBar button.mobileTabButtonActive {
-  background-color: rgba(255, 255, 255, 0.06) !important;
-}
-body.ui-style-retro .mobileTabBar button.mobileTabButtonActive,
-body.ui-style-retro .mobileTabBar button.mobileTabButtonActive:hover {
-  color: #ff4e42 !important;
-  border-bottom-color: #ff4e42 !important;
-}
-
-/* FUTURE: VU Meter styling - instrument gauge */
-body.ui-style-future .ui-vu-meter {
-  /* No background, no border */
-  background: transparent !important;
-  border: none !important;
-  box-shadow: none !important;
-}
-body.ui-style-future .ui-vu-meter svg,
-body.ui-style-future .ui-vu-meter > div {
-  background: transparent !important;
-}
-
-/* FUTURE: VU Meter label text - lighter weight and larger size */
-body.ui-style-future .ui-vu-meter .vu-meter-label {
-  font-weight: 200 !important;
-  font-size: 14px !important;
-}
-
-/* FUTURE: VU Meter value display (number below label) - 14px */
-body.ui-style-future .ui-vu-meter > div > div > div:last-child {
-  font-weight: 600 !important;
-  font-size: 14px !important;
-}
-
-/* FUTURE: VU Meter - chromatic aberration at 50% */
-body.ui-style-future .ui-vu-meter,
-body.ui-style-future .ui-vu-meter * {
-  text-shadow: var(--ui-text-glow), 0.75px 0 0 rgba(255, 0, 0, 0.3), -0.75px 0 0 rgba(0, 255, 255, 0.3) !important;
-}
-
-/* FUTURE: Toggle/Checkbox styling - monochrome instrument */
-body.ui-style-future input[type="checkbox"].ui-toggle,
-body.ui-style-future input[type="checkbox"] {
-  accent-color: var(--toggle-accent) !important;
-}
-
-/* FUTURE: Label background when checkbox is checked */
-body.ui-style-future label:has(input[type="checkbox"].ui-toggle:checked) {
-  background: var(--toggle-bg-checked) !important;
-  border-color: var(--toggle-border-checked) !important;
-}
-
-/* RETRO style - CRT/terminal/cyberpunk dossier aesthetic */
-body.ui-style-retro {
-  /* Color palette: warm near-black, cold violet/blue phosphor */
-  --ui-bg: #0a0809; /* Warm dirty black (CRT shadow) */
-  /* Two-layer material system */
-  --panel-bg: rgba(160, 200, 255, 0.04); /* Outer card: translucent */
-  --panel-blur: 0px; /* RETRO: no blur (CRT screen) */
-  --surface-bg: rgba(0, 0, 0, 0.3); /* Inner surface: darker, less transparent */
-  --surface-blur: 0px; /* Inner: no blur */
-  --plot-bg: rgba(5, 4, 8, 0.4); /* Waveform/plot area: translucent */
-  --plot-blur: 0px; /* Plot: no blur */
-  /* Legacy aliases for compatibility */
-  --ui-panel-bg: var(--panel-bg);
-  --ui-panel-bg-2: rgba(160, 200, 255, 0.06);
-  --ui-text: rgba(117, 175, 231, 1); /* Cold violet-blue phosphor */
-  --ui-muted: rgba(140, 180, 255, 0.65); /* Dimmed phosphor */
-  --ui-muted-2: rgba(150, 190, 255, 0.75); /* Brighter muted phosphor */
-  --ui-accent: #80c0ff; /* Brighter phosphor highlight (active states) */
-  --ui-accent-rgba: rgba(128, 192, 255, 0.9);
-  --ui-border: rgba(128, 192, 255, 0.25); /* Phosphor frame lines */
-  --ui-border-2: rgba(128, 192, 255, 0.35); /* Stronger grid lines */
-  --ui-border-3: rgba(128, 192, 255, 0.15); /* Subtle separators */
-  --ui-shadow: inset 0 0 0 1px rgba(128, 192, 255, 0.15), 0 0 8px rgba(128, 192, 255, 0.1);
-  --ui-radius: 0px; /* Hard corners - terminal grids */
-  --ui-radius-sm: 0px;
-  --ui-radius-xs: 0px;
-  --ui-gap: 8px;
-  
-  /* Typography: Hard monospace bitmap terminal aesthetic */
-  --ui-font-family: "Courier New", Courier, "Liberation Mono", "DejaVu Sans Mono", "Bitstream Vera Sans Mono", "Consolas", "Monaco", "Lucida Console", monospace !important;
-  --ui-font-weight-base: 500; /* Slightly heavier for bitmap feel */
-  --ui-font-weight-heading: 600; /* Bolder headings */
-  --ui-letter-spacing-base: 0.04em; /* Tighter monospace */
-  --ui-letter-spacing-heading: 0.06em; /* Wider for emphasis */
-  --ui-text-transform: uppercase; /* Always uppercase */
-  --ui-font-size-heading: 0.9em; /* Slightly smaller, compact */
-  --ui-line-height-base: 1.3; /* Very tight, compact */
-  --ui-line-height-heading: 1.2; /* Extremely tight headings */
-  --ui-text-shadow: 0 0 2px rgba(128, 192, 255, 0.3), 0 0 4px rgba(128, 192, 255, 0.1); /* Phosphor glow */
-  --ui-chromatic-aberration: 0.75px 0 0 rgba(255, 100, 200, 0.55), -0.75px 0 0 rgba(100, 200, 255, 0.55);
-  
-  /* Waveform: Telemetry - grid-heavy, pixel/dither, phosphor line (uses plot-bg variable) */
-  --wf-bg: var(--plot-bg);
-  --wf-border: rgba(128, 192, 255, 0.3);
-  --wf-line-color: rgba(128, 192, 255, 0.95); /* Bright phosphor */
-  --wf-bar-color: rgba(128, 192, 255, 0.90);
-  --wf-grid-color: rgba(128, 192, 255, 0.15); /* Visible grid */
-  --wf-line-thickness: 1;
-  --wf-bar-thickness: 1;
-  --wf-opacity: 1;
-  --wf-blur: 0;
-  --wf-contrast: 1.2; /* High contrast */
-  --wf-brightness: 1.05; /* Bright phosphor */
-  --wf-image-rendering: pixelated; /* Pixel/dither feel */
-  --wf-grid-visible: 1; /* Strong grid */
-  
-  /* VU Meter: Telemetry display - phosphor glow aesthetic */
-  --vu-bg: rgba(10, 8, 12, 0.95);
-  --vu-arc-color-0: rgba(100, 150, 220, 0.5); /* Dim phosphor */
-  --vu-arc-color-50: rgba(140, 190, 255, 0.7); /* Medium phosphor */
-  --vu-arc-color-100: rgba(128, 192, 255, 0.9); /* Bright phosphor */
-  --vu-needle-color: rgba(160, 220, 255, 0.95); /* Bright needle */
-  --vu-needle-glow: rgba(128, 192, 255, 0.5); /* Strong glow */
-  --vu-label-color: rgba(140, 180, 255, 0.7);
-  --vu-value-color: rgba(160, 210, 255, 0.9);
-  --vu-tick-color-major: rgba(150, 200, 255, 0.6);
-  --vu-tick-color-minor: rgba(120, 170, 240, 0.35);
-  
-  /* Toggle/Checkbox colors - phosphor terminal */
-  --toggle-accent: rgba(128, 192, 255, 0.9);
-  --toggle-accent-checked: rgba(128, 192, 255, 0.9);
-  --toggle-bg: rgba(160, 200, 255, 0.03);
-  --toggle-bg-checked: rgba(128, 192, 255, 0.08);
-  --toggle-border: rgba(128, 192, 255, 0.25);
-  --toggle-border-checked: rgba(128, 192, 255, 0.5);
-  --toggle-text: rgba(140, 180, 255, 0.65);
-  --toggle-text-checked: rgba(160, 210, 255, 0.9);
-  
-  /* RETRO: VU Meter styling - telemetry display */
-body.ui-style-retro .ui-vu-meter {
-  /* Colors read from variables automatically */
-}
-
-/* RETRO: VU Meter - chromatic aberration at 50% */
-body.ui-style-retro .ui-vu-meter,
-body.ui-style-retro .ui-vu-meter * {
-  text-shadow: var(--ui-text-shadow), 0.75px 0 0 rgba(255, 100, 200, 0.275), -0.75px 0 0 rgba(100, 200, 255, 0.275) !important;
-}
-
-/* RETRO: Toggle/Checkbox styling - phosphor terminal */
-body.ui-style-retro input[type="checkbox"].ui-toggle,
-body.ui-style-retro input[type="checkbox"] {
-  accent-color: var(--toggle-accent) !important;
-}
-
-/* RETRO: Label background when checkbox is checked */
-body.ui-style-retro label:has(input[type="checkbox"].ui-toggle:checked) {
-  background: var(--toggle-bg-checked) !important;
-  border-color: var(--toggle-border-checked) !important;
-}
-  
-  /* Apply typography */
-  font-family: var(--ui-font-family) !important;
-  letter-spacing: var(--ui-letter-spacing-base);
-  line-height: var(--ui-line-height-base);
-  -webkit-font-smoothing: antialiased;
-  -moz-osx-font-smoothing: auto;
-  text-rendering: optimizeSpeed;
-  text-shadow: var(--ui-text-shadow);
-}
-
-/* RETRO: Force monospace and dramatic bitmap typography on ALL elements */
-body.ui-style-retro *,
-body.ui-style-retro *::before,
-body.ui-style-retro *::after {
-  font-family: var(--ui-font-family) !important;
-  letter-spacing: var(--ui-letter-spacing-base) !important;
-  line-height: var(--ui-line-height-base) !important;
-  text-transform: var(--ui-text-transform) !important;
-  text-shadow: var(--ui-text-shadow) !important;
-  font-weight: var(--ui-font-weight-base) !important;
-}
-
-/* RETRO: Dramatic heading typography */
-body.ui-style-retro [style*="fontWeight: 700"],
-body.ui-style-retro [style*="font-weight: 700"],
-body.ui-style-retro h1,
-body.ui-style-retro h2,
-body.ui-style-retro h3,
-body.ui-style-retro h4,
-body.ui-style-retro h5,
-body.ui-style-retro h6 {
-  text-transform: var(--ui-text-transform) !important;
-  letter-spacing: var(--ui-letter-spacing-heading) !important;
-  font-size: var(--ui-font-size-heading) !important;
-  font-weight: var(--ui-font-weight-heading) !important;
-  line-height: var(--ui-line-height-heading) !important;
-}
-
-/* RETRO: Force hard corners everywhere */
-body.ui-style-retro *,
-body.ui-style-retro *::before,
-body.ui-style-retro *::after {
-  border-radius: 0 !important;
-}
-
-/* RETRO: Two-layer material system - outer panels (translucent, no blur) */
-body.ui-style-retro .uiTopLeft > div > div > div > div,
-body.ui-style-retro .uiRight > div > div > div > div,
-body.ui-style-retro .uiTopCenter > div,
-body.ui-style-retro .uiBottomCenter > div > div {
-  position: relative;
-  border: 1px solid var(--ui-border) !important;
-  border-radius: 0 !important;
-  box-shadow: var(--ui-shadow) !important;
-  background: var(--panel-bg) !important;
-  backdrop-filter: blur(var(--panel-blur)) !important;
-  -webkit-backdrop-filter: blur(var(--panel-blur)) !important;
-}
-
-/* RETRO: Inner surfaces (darker, no blur) */
-body.ui-style-retro .param-feature-item,
-body.ui-style-retro [style*="background: rgba(0,0,0"] {
-  background: var(--surface-bg) !important;
-  backdrop-filter: none !important;
-  -webkit-backdrop-filter: none !important;
-}
-
-/* RETRO: Remove blur from nested elements inside cards (override inline styles) */
-body.ui-style-retro .uiTopLeft > div > div > div > div [style*="backdropFilter"],
-body.ui-style-retro .uiTopLeft > div > div > div > div [style*="backdrop-filter"],
-body.ui-style-retro .uiRight > div > div > div > div [style*="backdropFilter"],
-body.ui-style-retro .uiRight > div > div > div > div [style*="backdrop-filter"],
-body.ui-style-retro .uiTopCenter > div [style*="backdropFilter"],
-body.ui-style-retro .uiTopCenter > div [style*="backdrop-filter"],
-body.ui-style-retro .uiBottomCenter > div > div [style*="backdropFilter"],
-body.ui-style-retro .uiBottomCenter > div > div [style*="backdrop-filter"] {
-  backdrop-filter: none !important;
-  -webkit-backdrop-filter: none !important;
-}
-
-/* RETRO: Waveform plot area (translucent, no blur) */
-body.ui-style-retro .ui-waveform {
-  background: var(--plot-bg) !important;
-  backdrop-filter: none !important;
-  -webkit-backdrop-filter: none !important;
-}
-
-/* RETRO: Corner markers (terminal aesthetic) */
-body.ui-style-retro .uiTopLeft > div > div > div > div::after,
-body.ui-style-retro .uiRight > div > div > div > div::after,
-body.ui-style-retro .uiTopCenter > div::after,
-body.ui-style-retro .uiBottomCenter > div > div::after {
-  content: "";
-  position: absolute;
-  width: 4px;
-  height: 4px;
-  border: 1px solid var(--ui-accent);
-  pointer-events: none;
-  opacity: 0.4;
-  z-index: 10;
-}
-
-body.ui-style-retro .uiTopLeft > div > div > div > div::after {
-  top: -2px;
-  left: -2px;
-  border-right: none;
-  border-bottom: none;
-}
-
-body.ui-style-retro .uiRight > div > div > div > div::after {
-  top: -2px;
-  left: -2px;
-  border-right: none;
-  border-bottom: none;
-}
-
-body.ui-style-retro .uiTopCenter > div::after {
-  top: -2px;
-  left: -2px;
-  border-right: none;
-  border-bottom: none;
-}
-
-body.ui-style-retro .uiBottomCenter > div > div::after {
-  top: -2px;
-  left: -2px;
-  border-right: none;
-  border-bottom: none;
-}
-
-/* RETRO: Dithering/noise grain overlay on panels */
-body.ui-style-retro .uiTopLeft > div > div > div > div::before,
-body.ui-style-retro .uiRight > div > div > div > div::before,
-body.ui-style-retro .uiTopCenter > div::before,
-body.ui-style-retro .uiBottomCenter > div > div::before {
-  content: "";
-  position: absolute;
-  inset: 0;
-  pointer-events: none;
-  opacity: 0.06;
-  background-image: 
-    repeating-linear-gradient(0deg, transparent, transparent 2px, rgba(128, 192, 255, 0.03) 2px, rgba(128, 192, 255, 0.03) 3px),
-    repeating-linear-gradient(90deg, transparent, transparent 2px, rgba(128, 192, 255, 0.025) 2px, rgba(128, 192, 255, 0.025) 3px),
-    repeating-linear-gradient(45deg, transparent, transparent 3px, rgba(128, 192, 255, 0.02) 3px, rgba(128, 192, 255, 0.02) 4px);
-  background-size: 100% 100%, 100% 100%, 100% 100%;
-  mix-blend-mode: screen;
-  z-index: 1;
-}
-
-/* RETRO: Chromatic aberration - set on body only (inherited) to avoid FPS/memory cost from matching every element */
-body.ui-style-retro {
-  text-shadow: var(--ui-text-shadow), var(--ui-chromatic-aberration) !important;
-}
-
-/* RETRO: Compact bitmap terminal spacing (letter-spacing/line-height only; text-shadow inherits from body) */
-body.ui-style-retro div,
-body.ui-style-retro span,
-body.ui-style-retro p,
-body.ui-style-retro label,
-body.ui-style-retro *:not(.canvas-only-button) {
-  letter-spacing: var(--ui-letter-spacing-base) !important;
-  line-height: var(--ui-line-height-base) !important;
-}
-
-/* RETRO: Input/select/button styling - terminal interface (1px borders) */
-body.ui-style-retro input[type="range"],
-body.ui-style-retro input[type="text"],
-body.ui-style-retro input[type="number"],
-body.ui-style-retro select,
-body.ui-style-retro button {
-  border: 1px solid var(--ui-border-2) !important;
-  border-radius: 0 !important;
-  background: var(--ui-panel-bg-2) !important;
-  color: var(--ui-text) !important;
-  font-family: inherit !important;
-  letter-spacing: 0.02em;
-  line-height: 1.4;
-  box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.5) !important;
-}
-
-body.ui-style-retro input[type="range"] {
-  -webkit-appearance: none !important;
-  appearance: none !important;
-  background: transparent !important;
-  accent-color: var(--ui-accent) !important;
-}
-
-body.ui-style-retro input[type="range"]::-webkit-slider-runnable-track {
-  width: 100% !important;
-  height: 8px !important;
-  background: rgba(128, 192, 255, 0.15) !important;
-  border: 1px solid var(--ui-border-2) !important;
-  border-radius: 0 !important;
-  cursor: pointer !important;
-}
-
-body.ui-style-retro input[type="range"]::-webkit-slider-thumb {
-  -webkit-appearance: none !important;
-  appearance: none !important;
-  width: 4px !important;
-  height: 8px !important;
-  background: rgba(128, 192, 255, 0.15) !important;
-  border: none !important;
-  box-shadow: none !important;
-  cursor: pointer !important;
-  margin-top: 0 !important;
-  border-radius: 0 !important;
-  outline: none !important;
-}
-
-body.ui-style-retro input[type="range"]::-moz-range-track {
-  width: 100% !important;
-  height: 8px !important;
-  background: rgba(128, 192, 255, 0.15) !important;
-  border: 1px solid var(--ui-border-2) !important;
-  border-radius: 0 !important;
-  cursor: pointer !important;
-}
-
-body.ui-style-retro input[type="range"]::-moz-range-thumb {
-  width: 4px !important;
-  height: 8px !important;
-  background: rgba(128, 192, 255, 0.15) !important;
-  border: none !important;
-  box-shadow: none !important;
-  cursor: pointer !important;
-  border-radius: 0 !important;
-  outline: none !important;
-}
-
-body.ui-style-retro input[type="range"]::-webkit-slider-runnable-track {
-  cursor: pointer !important;
-}
-
-body.ui-style-retro input[type="range"]::-moz-range-track {
-  cursor: pointer !important;
-}
-
-body.ui-style-retro select {
-  background-color: var(--ui-panel-bg-2) !important;
-}
-
-body.ui-style-retro button {
-  border: 1px solid var(--ui-border-2) !important;
-  background: var(--ui-panel-bg-2) !important;
-  color: var(--ui-text) !important;
-  box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.5), 0 0 4px rgba(128, 192, 255, 0.1) !important;
-  text-shadow: 0 0 2px rgba(128, 192, 255, 0.3);
-}
-
-body.ui-style-retro button:hover {
-  background: var(--ui-panel-bg) !important;
-  border-color: var(--ui-accent) !important;
-  box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.5), 0 0 6px rgba(128, 192, 255, 0.2) !important;
-  text-shadow: 0 0 4px rgba(128, 192, 255, 0.5);
-}
-
-/* RETRO: Dropdown/details styling (terminal grid) */
-body.ui-style-retro details summary {
-  border: 1px solid var(--ui-border) !important;
-  border-radius: 0 !important;
-  background: var(--ui-panel-bg-2) !important;
-  color: var(--ui-text) !important;
-  font-family: inherit !important;
-  letter-spacing: 0.02em;
-  line-height: 1.4;
-  box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.5) !important;
-  text-shadow: 0 0 2px rgba(128, 192, 255, 0.3);
-}
-
-body.ui-style-retro details[open] > div {
-  border: 1px solid var(--ui-border) !important;
-  border-radius: 0 !important;
-  background: var(--ui-panel-bg) !important;
-  box-shadow: inset 0 0 0 1px rgba(128, 192, 255, 0.2), 0 0 4px rgba(128, 192, 255, 0.1) !important;
-}
-
-/* RETRO: Waveform styling - telemetry aesthetic */
-body.ui-style-retro .ui-waveform,
-body.ui-style-retro .ui-waveform canvas,
-body.ui-style-retro .ui-waveform-param,
-body.ui-style-retro .ui-waveform-param canvas {
-  image-rendering: var(--wf-image-rendering) !important;
-  filter: contrast(var(--wf-contrast)) brightness(var(--wf-brightness)) !important;
-  opacity: var(--wf-opacity) !important;
-  border: 1px solid var(--wf-border) !important;
-  background: var(--wf-bg) !important;
-  box-shadow: inset 0 0 8px rgba(128, 192, 255, 0.15), 0 0 4px rgba(128, 192, 255, 0.1) !important;
-}
-
-/* RETRO: CRT scanlines overlay (horizontal lines across UI) */
-body.ui-style-retro .uiOverlay::before {
-  content: "";
-  position: absolute;
-  inset: 0;
-  pointer-events: none;
-  opacity: 0.12;
-  background-image: repeating-linear-gradient(
-    0deg,
-    transparent,
-    transparent 1px,
-    rgba(128, 192, 255, 0.08) 1px,
-    rgba(128, 192, 255, 0.08) 2px
-  );
-  background-size: 100% 2px;
-  mix-blend-mode: screen;
-  z-index: 9999;
-}
-
-/* RETRO: CRT dithering/noise overlay (global) */
-body.ui-style-retro .uiOverlay::after {
-  content: "";
-  position: absolute;
-  inset: 0;
-  pointer-events: none;
-  opacity: 0.04;
-  background-image: 
-    repeating-linear-gradient(0deg, transparent, transparent 1px, rgba(128, 192, 255, 0.02) 1px, rgba(128, 192, 255, 0.02) 2px),
-    repeating-linear-gradient(90deg, transparent, transparent 1px, rgba(128, 192, 255, 0.015) 1px, rgba(128, 192, 255, 0.015) 2px);
-  background-size: 100% 100%, 100% 100%;
-  mix-blend-mode: screen;
-  z-index: 10000;
-}
-
-.appRoot {
-  position: relative;
-  width: 100vw;
-  height: 100vh;
-  min-width: 100vw;
-  min-height: 100vh;
-  max-width: 100vw;
-  max-height: 100vh;
-  overflow: hidden;
-  background: #000000;
-  color: var(--ui-text, white);
-}
-
-.mainCanvas {
-  position: absolute;
-  inset: 0;
-  width: 100%;
-  height: 100%;
-  min-width: 100%;
-  min-height: 100%;
-  max-width: 100%;
-  max-height: 100%;
-  display: block;
-  background: #000000;
-}
-
-.mainCanvas canvas {
-  background: #000000;
-  display: block;
-}
-
-/* CAM preset buttons: in mainCanvas only on mobile (top-left over canvas). On desktop, CAM lives in .desktopCamWrap inside uiTopLeft. */
-.mainCanvas .mobileCamAnchor {
-  position: absolute;
-  top: 5px;
-  left: 0px;
-  z-index: 20;
-  width: calc(100% - 24px);
-  max-width: none;
+:root {
+  --text: #ececea;
+  --muted: rgba(236, 236, 234, 0.6);
+  --line: rgba(236, 236, 234, 0.12);
+  --line-strong: rgba(236, 236, 234, 0.26);
+  --panel: rgba(9, 9, 10, 0.95);
+  --field: rgba(236, 236, 234, 0.06);
+  --field-hover: rgba(236, 236, 234, 0.11);
+  --accent: #ff4e42;
+
+  --row: 30px; /* height of one control line */
+  --pad: 14px;
+  --edge: 16px; /* distance from panels to the screen edge */
+  --left: 292px;
+  --right: 236px;
+
+  /* Read by the spectrum canvas and the meters */
+  --wf-bg: transparent;
+  --wf-border: transparent;
+  --wf-line-color: rgba(236, 236, 234, 0.88);
+  --wf-grid-color: rgba(236, 236, 234, 0.06);
+  --ui-muted: rgba(236, 236, 234, 0.45);
+  --vu-label-color: rgba(236, 236, 234, 0.6);
+}
+
+* {
   box-sizing: border-box;
-  pointer-events: auto;
-  padding-left: 5px;
-  padding-right: 5px;
 }
 
-.uiOverlay {
+html,
+body {
+  margin: 0;
+  height: 100%;
+  overflow: hidden;
+  background: #000;
+  color: var(--text);
+  font: 400 13px/1.3 "Arial Narrow", "Roboto Condensed", "Helvetica Neue", Arial, sans-serif;
+  letter-spacing: 0.02em;
+  -webkit-font-smoothing: antialiased;
+  -webkit-text-size-adjust: 100%;
+}
+
+[hidden] {
+  display: none !important;
+}
+
+h2,
+h3,
+h4,
+p {
+  margin: 0;
+  font: inherit;
+}
+
+button {
+  font: inherit;
+  letter-spacing: inherit;
+  color: inherit;
+  background: none;
+  border: 0;
+  border-radius: 0;
+  padding: 0;
+  cursor: pointer;
+  touch-action: manipulation;
+  -webkit-tap-highlight-color: transparent;
+}
+
+button:disabled {
+  cursor: default;
+  opacity: 0.35;
+}
+
+:focus-visible {
+  outline: 1px solid var(--accent);
+  outline-offset: 2px;
+}
+
+/* --------------------------------------------------------------- Panels -- */
+
+.app,
+.stage {
   position: absolute;
   inset: 0;
-  pointer-events: none; /* IMPORTANT */
+  overflow: hidden;
+  background: #000;
 }
 
-.uiTopLeft {
+.dock {
+  display: contents;
+}
+
+.panel {
   position: absolute;
-  top: clamp(8px, 1.5vh, 16px);
-  left: clamp(8px, 1vw, 16px);
-  width: clamp(280px, 25vw, 360px);
-  max-width: calc(100vw - clamp(8px, 1vw, 16px) * 2);
-  pointer-events: auto;
+  background: var(--panel);
+  border: 1px solid var(--line);
 }
 
-.uiTopCenter {
-  position: absolute;
-  top: clamp(8px, 1.5vh, 16px);
-  left: 50%;
-  transform: translateX(-50%);
-  pointer-events: auto;
-  z-index: 10;
-  display: flex;
-  gap: clamp(12px, 2vw, 24px);
-  align-items: flex-start;
-  max-width: calc(100vw - clamp(8px, 1vw, 16px) * 2);
+.panel h2 {
+  font-size: 13px;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
 }
 
-.uiBottomCenter {
-  position: absolute;
-  bottom: clamp(8px, 1.5vh, 16px);
-  left: 50%;
-  transform: translateX(-50%);
-  width: clamp(320px, 40vw, 520px);
-  max-width: calc(100vw - clamp(8px, 1vw, 16px) * 2);
-  pointer-events: auto;
-}
-
-.uiRight {
-  position: absolute;
-  top: clamp(8px, 1.5vh, 16px);
-  right: clamp(8px, 1vw, 16px);
-  width: clamp(280px, 25vw, 360px);
-  max-width: calc(100vw - clamp(8px, 1vw, 16px) * 2);
-  height: calc(100% - clamp(16px, 3vh, 32px));
-  pointer-events: auto;
-  display: flex;
-}
-
-.uiRightInner {
-  flex: 1;
+.controlPanel {
+  top: var(--edge);
+  left: var(--edge);
+  width: var(--left);
+  max-height: calc(100% - var(--edge) * 2);
   overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: none;
+}
+
+.signalPanel {
+  top: var(--edge);
+  right: var(--edge);
+  width: var(--right);
+  max-height: calc(100% - var(--edge) * 2);
+  display: flex;
+  flex-direction: column;
+}
+
+.signalPanel > h2 {
+  flex: none;
+  padding: var(--pad) var(--pad) 8px;
+}
+
+.panelScroll {
   min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: none;
+  padding: 0 var(--pad) var(--pad);
+}
+
+.inputPanel {
+  bottom: var(--edge);
+  /* Centred, but never under the side panels */
+  left: max(50%, calc(var(--edge) * 2 + var(--left) + min(230px, (100vw - var(--left) - var(--right) - var(--edge) * 4) / 2)));
+  width: min(460px, calc(100vw - var(--left) - var(--right) - var(--edge) * 4));
+  transform: translateX(-50%);
+  padding: 0 var(--pad) var(--pad);
+}
+
+.meters {
+  position: absolute;
+  top: var(--edge);
+  left: 50%;
+  transform: translateX(-50%);
+  display: flex;
+  gap: 20px;
+  pointer-events: none;
+}
+
+.meterText {
+  color: var(--muted);
+}
+
+.meterText span {
+  color: var(--text);
+  font-variant-numeric: tabular-nums;
+}
+
+.section {
+  display: grid;
+  gap: 6px;
+  padding: var(--pad);
+  border-top: 1px solid var(--line);
+}
+
+.section > h2 {
+  margin-bottom: 2px;
+}
+
+.rowGroup {
+  display: grid;
+}
+
+.rowGroup + .rowGroup {
+  padding-top: 6px;
+  border-top: 1px solid var(--line);
+}
+
+/* ------------------------------------------------------------- Controls -- */
+
+.row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-height: var(--row);
   min-width: 0;
 }
 
-/* ==========================================================================
-   Mobile/compact layout (2 cols + bottom row) - only at <=768px
-   Desktop layout unchanged; these rules apply only inside .appRootLayoutCompact
-   ========================================================================== */
-
-.appRootLayoutCompact {
-  --paramsW: 200px;
-  /* Locked height for bottom strip: fits INPUT tab; Avatar etc. scroll inside */
-  --bottomH: 320px;
-  --tabbarH: 48px;
-  --panelH: 32vh;
+.rowMain {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 12px;
 }
 
-@media (max-width: 768px) {
-  html, body {
-    height: 100%;
-    overflow: hidden;
-  }
-
-  .appRootLayoutCompact {
-    display: grid;
-    grid-template-columns: 1fr 50vw;
-    grid-template-rows: minmax(0, 1fr) auto;
-    grid-template-areas: "canvas params" "bottom bottom";
-    position: fixed;
-    inset: 0;
-    overflow: hidden;
-  }
-
-  /* Critical: allow grid children to shrink (no viewport overflow) */
-  .appRootLayoutCompact > *,
-  .appRootLayoutCompact .mainCanvas,
-  .appRootLayoutCompact .uiRight,
-  .appRootLayoutCompact .mobileBottomWrap {
-    min-height: 0;
-    min-width: 0;
-  }
-
-  .appRootLayoutCompact .mainCanvas {
-    grid-area: canvas;
-    position: relative;
-    min-height: 0;
-    min-width: 0;
-    overflow: hidden;
-    inset: unset;
-    width: 100%;
-    height: 100%;
-    max-width: none;
-    max-height: none;
-    z-index: 1;
-  }
-
-  .appRootLayoutCompact .mainCanvas canvas {
-    position: absolute;
-    inset: 0;
-    width: 100%;
-    height: 100%;
-    display: block;
-  }
-
-  .appRootLayoutCompact .uiOverlay {
-    display: contents;
-  }
-
-  .appRootLayoutCompact .uiOverlay > .uiTopCenter {
-    grid-area: canvas;
-  }
-
-  .appRootLayoutCompact .uiOverlay > .mobileBottomWrap {
-    grid-area: bottom;
-    min-height: 0;
-    overflow: hidden;
-    display: flex;
-    flex-direction: column;
-    pointer-events: auto;
-    z-index: 10;
-    --tabbarH: 48px;
-  }
-
-  .appRootLayoutCompact .uiOverlay > .uiRight {
-    grid-area: params;
-    position: relative;
-    top: auto;
-    right: auto;
-    width: 100%;
-    max-width: none;
-    height: 100%;
-    min-height: 0;
-    overflow: auto;
-    z-index: 2;
-  }
-
-  /* Hide VU meter on mobile */
-  .appRootLayoutCompact .uiTopCenter {
-    display: none !important;
-  }
-
-  /* Hide canvas-only toggle, desktop CAM, and renderer debug overlay on mobile */
-  .appRootLayoutCompact .canvas-only-button,
-  .appRootLayoutCompact .canvas-only-wrap,
-  .appRootLayoutCompact .desktopCamWrap,
-  .appRootLayoutCompact .rendererDebugOverlay {
-    display: none !important;
-  }
-
-  /* On mobile: hide stacked panels inside bottom; show tabbar + panel only */
-  .appRootLayoutCompact .mobileBottomWrap > .uiTopLeft,
-  .appRootLayoutCompact .mobileBottomWrap > .uiBottomCenter {
-    display: none !important;
-  }
-
-  /* CAM top-left over canvas (mobile only; desktop uses .desktopCamWrap in uiTopLeft) */
-  .appRootLayoutCompact .mainCanvas .mobileCamAnchor {
-    position: absolute;
-    top: 5px;
-    left: 0px;
-    z-index: 60;
-    width: calc(100% - 24px);
-    box-sizing: border-box;
-    pointer-events: auto;
-    padding-left: 5px;
-    padding-right: 5px;
-  }
-
-  /* Single scroller: only .mobilePanelArea scrolls; .mobileBottomWrap clips */
-  .appRootLayoutCompact .mobileBottomWrap {
-    display: flex;
-    flex-direction: column;
-    overflow: hidden;
-    min-height: 0;
-  }
-
-  .appRootLayoutCompact .mobileBottomWrap > .mobilePanelArea {
-    flex: 0 0 300px;
-    height: 300px;
-    min-height: 0;
-    overflow: auto;
-    -webkit-overflow-scrolling: touch;
-  }
-
-  /* Tab children: allow shrink, no nested scroll, no viewport height/fixed */
-  .appRootLayoutCompact .mobilePanelArea > * {
-    min-height: 0;
-    min-width: 0;
-  }
-
-  .appRootLayoutCompact .mobilePanelArea > * > * {
-    min-height: 0;
-    min-width: 0;
-  }
-
-  /* Override viewport height and fixed pos inside tab content (prevents double scroll) */
-  .appRootLayoutCompact .mobilePanelArea [style*="100vh"],
-  .appRootLayoutCompact .mobilePanelArea [style*="100dvh"],
-  .appRootLayoutCompact .mobilePanelArea [style*="100svh"],
-  .appRootLayoutCompact .mobilePanelArea [style*="position: fixed"],
-  .appRootLayoutCompact .mobilePanelArea [style*="height: calc(100vh"],
-  .appRootLayoutCompact .mobilePanelArea [style*="height: calc(100dvh"] {
-    height: auto !important;
-    max-height: none !important;
-    position: static !important;
-  }
-
-  /* Remove nested overflow so only .mobilePanelArea scrolls (exclude details/dropdown content) */
-  .appRootLayoutCompact .mobilePanelArea > div {
-    overflow: visible !important;
-  }
-
-  .appRootLayoutCompact .mobilePanelArea > div > div:not(details) {
-    overflow: visible !important;
-  }
-
-  /* Flex/grid wrappers inside tab content must allow shrink */
-  .appRootLayoutCompact .mobilePanelArea [style*="display: flex"],
-  .appRootLayoutCompact .mobilePanelArea [style*="display: grid"] {
-    min-height: 0;
-    min-width: 0;
-  }
-
-  .appRootLayoutCompact .mobilePanelArea .panelContent,
-  .appRootLayoutCompact .mobilePanelArea .mobilePanelContent {
-    min-height: 0;
-  }
-
-  .inputMeasureGhost {
-    position: absolute;
-    left: -9999px;
-    top: 0;
-    visibility: hidden;
-    pointer-events: none;
-    width: 100vw;
-  }
-
-  /* AVATAR tab on mobile: hide section headers, reduce gap, move 360° below sliders */
-  .mobileAvatarTab .mobileAvatarSectionHeader {
-    display: none !important;
-  }
-
-  .mobileAvatarTab .mobileAvatarTabInner {
-    gap: 8 !important;
-  }
-
-  .mobileAvatarTab > div > div {
-    padding: 8px !important;
-  }
-
-  .appRootLayoutCompact .mobileBottomWrap > .mobileTabBar {
-    flex: 0 0 var(--tabbarH);
-    height: var(--tabbarH);
-    position: relative;
-    pointer-events: auto;
-    display: flex;
-    align-items: stretch;
-    background: var(--panel-bg, rgba(255,255,255,0.03));
-    border-top: 1px solid var(--ui-border-3, rgba(255,255,255,0.08));
-  }
-
-  /* Tab buttons: constant font size/weight (like CAM), active = red like cam-preset-button-active */
-  .mobileTabBar button.mobileTabButton {
-    font-family: ui-monospace, "Cascadia Code", "Source Code Pro", Menlo, Consolas, monospace !important;
-    font-size: 21px !important;
-    font-weight: 500 !important;
-    letter-spacing: normal !important;
-    line-height: normal !important;
-    color: rgba(255, 255, 255, 0.7) !important;
-    background: transparent !important;
-    border-bottom: 2px solid transparent !important;
-    transition: color 0.15s, background 0.15s, border-color 0.15s;
-  }
-  .mobileTabBar button.mobileTabButton:hover {
-    background: rgba(255, 255, 255, 0.06) !important;
-  }
-  .mobileTabBar button.mobileTabButtonActive,
-  .mobileTabBar button.mobileTabButtonActive:hover {
-    color: #ff4e42 !important;
-    background: rgba(255, 255, 255, 0.06) !important;
-    border-bottom-color: #ff4e42 !important;
-  }
+.rowLabel {
+  flex: 0 0 56px;
+  color: var(--muted);
 }
 
-/* Desktop: layout wrapper is transparent (no grid), mobileBottomWrap is pass-through */
-.appRootLayoutCompact {
-  width: 100%;
-  height: 100%;
+.rowValue {
+  flex: 0 0 34px;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
 }
 
-@media (min-width: 769px) {
-  .appRootLayoutCompact {
-    display: block;
-    position: relative;
-  }
-
-  .mobileBottomWrap {
-    display: contents;
-  }
-
-  .mobileTabBar,
-  .mobilePanelArea {
-    display: none !important;
-  }
-
-  .inputMeasureGhost {
-    display: none !important;
-  }
-
-  /* Desktop: CAM lives in uiTopLeft (.desktopCamWrap); hide the copy in mainCanvas */
-  .mainCanvas .mobileCamAnchor {
-    display: none !important;
-  }
-
-  .desktopCamWrap {
-    display: flex !important;
-    gap: 4px;
-    width: 100%;
-  }
+.row > .dropdown {
+  flex: 1;
 }
 
-/* Mobile only: align SIGNAL/MORPH tabs with CAM buttons (top: 5px in canvas) */
-@media (max-width: 768px) {
-  .appRootLayoutCompact .params-sub-tab-bar {
-    margin-top: -7px;
-  }
+.rowMain + .dropdown {
+  flex: 0 0 92px;
 }
 
-@media (max-width: 480px) {
-  .appRootLayoutCompact {
-    --bottomH: 42vh;
-  }
+/* Fader: a hairline that fills up to a thin handle */
+input[type="range"] {
+  --fill: 0%;
+  flex: 1;
+  min-width: 0;
+  height: var(--row);
+  margin: 0;
+  background: none;
+  -webkit-appearance: none;
+  appearance: none;
+  cursor: pointer;
+  touch-action: pan-y;
 }
 
-/* Container query support for responsive card layouts */
-@container (max-width: 300px) {
-  .card-content-compact {
-    gap: 6px !important;
-    padding: 8px !important;
-  }
-  
-  .card-label-value-stack {
-    flex-direction: column !important;
-    align-items: flex-start !important;
-  }
-  
-  .card-grid-single {
-    grid-template-columns: 1fr !important;
-  }
+input[type="range"]::-webkit-slider-runnable-track {
+  height: 2px;
+  background: linear-gradient(to right, var(--text) var(--fill), var(--line-strong) var(--fill));
 }
 
-@container (max-width: 250px) {
-  .card-content-very-compact {
-    gap: 4px !important;
-    padding: 6px !important;
-    font-size: 10px !important;
-  }
+input[type="range"]::-moz-range-track {
+  height: 2px;
+  background: linear-gradient(to right, var(--text) var(--fill), var(--line-strong) var(--fill));
 }
 
-/* Responsive parameter grid - becomes single column when narrow */
-@container (max-width: 350px) {
-  .param-feature-grid {
-    grid-template-columns: 1fr !important;
-    gap: 8px !important;
-  }
-  
-  .param-label-row {
-    grid-template-columns: 1fr !important;
-    gap: 6px !important;
-  }
-  
-  .param-feature-item {
-    padding: 8px !important;
-    gap: 6px !important;
-  }
-  
-  .param-feature-item > div {
-    font-size: 11px !important;
-  }
+input[type="range"]::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  width: 6px;
+  height: 16px;
+  margin-top: -7px;
+  background: var(--text);
 }
 
-@container (max-width: 300px) {
-  .param-feature-item {
-    padding: 6px !important;
-    gap: 4px !important;
-  }
-  
-  .param-feature-item > div {
-    font-size: 10px !important;
-  }
-  
-  .param-route-button {
-    padding: 6px 8px !important;
-    font-size: 10px !important;
-  }
+input[type="range"]::-moz-range-thumb {
+  width: 6px;
+  height: 16px;
+  border: 0;
+  border-radius: 0;
+  background: var(--text);
 }
 
-/* Responsive user controls - stack when narrow */
-@container (max-width: 320px) {
-  .user-controls-compact {
-    gap: 8px !important;
-  }
-  
-  .slider-label-stack {
-    flex-direction: column !important;
-    gap: 4px !important;
-  }
-  
-  .slider-label-stack > div:first-child {
-    font-size: 11px !important;
-  }
+/* Following the sound: the fader is a meter, not a control */
+input[type="range"]:disabled {
+  --text: var(--accent);
+  cursor: default;
 }
 
-/* Responsive avatar section - stack when narrow */
-@container (max-width: 220px) {
-  .avatar-section-compact {
-    gap: 6px !important;
-  }
+.switch {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  min-height: var(--row);
+  cursor: pointer;
 }
 
-/* Responsive audio card - stack controls when narrow */
-@container (max-width: 600px) {
-  .audio-controls-row {
-    flex-direction: column !important;
-    gap: 8px !important;
-  }
-  
-  .audio-controls-row > div:last-child {
-    display: grid !important;
-    grid-template-columns: 1fr !important;
-    gap: 8px !important;
-  }
-  
-  .audio-source-grid {
-    grid-template-columns: 1fr !important;
-  }
+.switchText small {
+  display: block;
+  font-size: 12px;
+  color: var(--muted);
 }
 
-@container (max-width: 450px) {
-  .audio-gain-controls {
-    min-width: 100% !important;
-  }
-  
-  .audio-gain-row {
-    grid-template-columns: 1fr !important;
-  }
+.switch input {
+  flex: none;
+  position: relative;
+  width: 30px;
+  height: 16px;
+  margin: 0;
+  -webkit-appearance: none;
+  appearance: none;
+  border: 1px solid var(--line-strong);
+  cursor: pointer;
 }
 
-/* ==========================================================================
-   Filmic Mode Overlays (vignette + glow + blur)
-   ========================================================================== */
-
-/* Vignette: subtle edge darkening */
-body.filmic-on::before {
+.switch input::after {
   content: "";
+  position: absolute;
+  inset: 3px auto 3px 3px;
+  width: 9px;
+  background: var(--muted);
+  transition: transform 0.12s;
+}
+
+.switch input:checked {
+  border-color: var(--accent);
+}
+
+.switch input:checked::after {
+  background: var(--accent);
+  transform: translateX(13px);
+}
+
+.dropdown {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  min-width: 0;
+  height: 28px;
+  padding: 0 9px;
+  background: var(--field);
+  text-align: left;
+}
+
+.dropdown.isEmpty {
+  color: var(--muted);
+}
+
+.dropdownText {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.dropdownArrow {
+  flex: none;
+  color: var(--muted);
+}
+
+.popover {
   position: fixed;
-  top: 0;
-  left: 0;
+  z-index: 100;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 10px 12px;
+  background: #101011;
+  border: 1px solid var(--line-strong);
+  outline: 0;
+}
+
+.popover .switch {
+  padding: 6px 0;
+}
+
+.popover .switch + .switch {
+  border-top: 1px solid var(--line);
+}
+
+.choices {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 4px;
+}
+
+.choice {
+  min-width: 0;
+  min-height: 30px;
+  padding: 4px 9px;
+  background: var(--field);
+  text-align: left;
+}
+
+.choice[aria-pressed="true"] {
+  background: var(--accent);
+  color: #000;
+}
+
+.choiceGroup {
+  margin-top: 12px;
+}
+
+.choiceGroup h4 {
+  margin-bottom: 5px;
+  color: var(--muted);
+}
+
+.popoverNote {
+  margin-top: 10px;
+  color: var(--muted);
+}
+
+/* Stays in reach however long the list is */
+.popoverFoot {
+  position: sticky;
+  bottom: -10px;
+  display: flex;
+  gap: 4px;
+  margin: 10px -12px -10px;
+  padding: 8px 12px;
+  background: #101011;
+  border-top: 1px solid var(--line);
+}
+
+.popoverFoot button {
+  flex: 1;
+  min-height: 30px;
+}
+
+/* --------------------------------------------------------------- Camera -- */
+
+.cams {
+  display: flex;
+}
+
+.cams button {
+  flex: 1;
+  height: 38px;
+  color: var(--muted);
+}
+
+.cams button[aria-pressed="true"],
+.tabs button[aria-pressed="true"] {
+  color: var(--accent);
+}
+
+.stage > .cams {
+  display: none;
+}
+
+.canvasOnly {
+  display: block;
   width: 100%;
+  height: 40px;
+  border-top: 1px solid var(--line);
+}
+
+/* --------------------------------------------------------------- Signal -- */
+
+.signal {
+  padding: 5px 0 7px;
+}
+
+.signalHead {
+  display: flex;
+  align-items: center;
+  height: 26px;
+}
+
+.signalHead h3 {
+  flex: 1;
+  min-width: 0;
+}
+
+.signalModes {
+  font-size: 11px;
+  color: var(--accent);
+}
+
+.dots {
+  display: grid;
+  place-items: center end;
+  width: 34px;
+  height: 26px;
+  color: var(--muted);
+}
+
+.dots.isOn {
+  color: var(--accent);
+}
+
+.signalLevel {
+  display: block;
+  height: 2px;
+  overflow: hidden;
+  background: var(--line);
+}
+
+.signalLevel > span {
+  display: block;
   height: 100%;
-  pointer-events: none;
-  z-index: 9998;
-  background: radial-gradient(
-    ellipse at center,
-    transparent 0%,
-    transparent 50%,
-    rgba(0, 0, 0, 0.15) 80%,
-    rgba(0, 0, 0, 0.3) 100%
-  );
-  opacity: 0.6;
-  mix-blend-mode: multiply;
+  background: var(--accent);
+  transform: scaleX(0);
+  transform-origin: left;
+  transition: transform 0.09s linear;
 }
 
-/* Glow: even stronger soft glow on canvas + saturation + contrast + brightness */
-body.filmic-on .mainCanvas {
-  filter: drop-shadow(0 0 30px rgba(255, 255, 255, 0.25)) drop-shadow(0 0 55px rgba(255, 255, 255, 0.15)) saturate(1.15) contrast(1.08) brightness(0.9);
+/* ---------------------------------------------------------------- Input -- */
+
+.sourceSwitch {
+  display: flex;
+  justify-content: center;
+  gap: 18px;
+  width: 100%;
+  height: 40px;
+  align-items: center;
+  font-size: 13px;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: rgba(236, 236, 234, 0.42);
 }
 
-/* Blur overlay: increased softness */
-body.filmic-on .mainCanvas::before {
-  content: "";
+.sourceSwitch .isOn {
+  color: var(--text);
+  box-shadow: 0 5px 0 -4px var(--accent);
+}
+
+.inputView {
+  position: relative;
+  height: 128px;
+  overflow: hidden;
+}
+
+.inputView canvas {
   position: absolute;
-  top: 0;
-  left: 0;
-  width: 100%;
-  height: 100%;
-  pointer-events: none;
-  z-index: 1;
-  backdrop-filter: blur(2.5px);
-  -webkit-backdrop-filter: blur(2.5px);
-  opacity: 0.65;
+  inset: 0;
+  display: block;
 }
 
-/* Motion blur/trace effect: strong for smooth movement */
-body.filmic-on .mainCanvas::after {
-  content: "";
+.inputStatus {
   position: absolute;
-  top: 0;
-  left: 0;
-  width: 100%;
+  inset: 0;
+  padding: 0 24px;
+  color: var(--text);
+  text-align: center;
+}
+
+.worldList {
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
   height: 100%;
-  pointer-events: none;
-  z-index: 2;
-  background: 
-    linear-gradient(90deg, transparent 0%, rgba(255, 255, 255, 0.04) 50%, transparent 100%),
-    linear-gradient(0deg, transparent 0%, rgba(255, 255, 255, 0.03) 50%, transparent 100%),
-    linear-gradient(45deg, transparent 0%, rgba(255, 255, 255, 0.02) 50%, transparent 100%),
-    linear-gradient(135deg, transparent 0%, rgba(255, 255, 255, 0.02) 50%, transparent 100%);
-  filter: blur(4.5px);
-  -webkit-filter: blur(4.5px);
-  opacity: 0.4;
-  mix-blend-mode: overlay;
-  animation: motion-trace 2s ease-in-out infinite;
 }
 
-@keyframes motion-trace {
-  0% {
-    transform: translateX(0) translateY(0);
-    opacity: 0.55;
+.worldRow {
+  display: grid;
+  grid-template-columns: 76px minmax(0, 1fr) 56px;
+  align-items: center;
+  gap: 10px;
+}
+
+.worldLast {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.worldBar {
+  height: 2px;
+  background: var(--line-strong);
+}
+
+.worldBar > span {
+  display: block;
+  height: 100%;
+  background: var(--accent);
+  transform-origin: left;
+  transition: transform 0.2s linear;
+}
+
+/* Technical read-out. Shown for load errors, or always with ?debug in the address. */
+.rendererDebugOverlay {
+  display: none;
+}
+
+.rendererDebugOverlay.isError,
+html[data-debug] .rendererDebugOverlay {
+  display: block;
+}
+
+@media (hover: hover) {
+  .dropdown:hover,
+  .choice:not([aria-pressed="true"]):not(:disabled):hover {
+    background: var(--field-hover);
   }
-  12.5% {
-    transform: translateX(1.5px) translateY(-0.8px);
-    opacity: 0.55;
+
+  .dots:not(.isOn):hover,
+  .cams button:not([aria-pressed="true"]):hover,
+  .tabs button:not([aria-pressed="true"]):hover,
+  .sourceSwitch:hover span {
+    color: var(--text);
   }
-  25% {
-    transform: translateX(2px) translateY(-1px);
-    opacity: 0.55;
-  }
-  37.5% {
-    transform: translateX(1px) translateY(0.5px);
-    opacity: 0.55;
-  }
-  50% {
-    transform: translateX(0) translateY(0);
-    opacity: 0.55;
-  }
-  62.5% {
-    transform: translateX(-1.5px) translateY(0.8px);
-    opacity: 0.55;
-  }
-  75% {
-    transform: translateX(-2px) translateY(1px);
-    opacity: 0.55;
-  }
-  87.5% {
-    transform: translateX(-1px) translateY(-0.5px);
-    opacity: 0.55;
-  }
-  100% {
-    transform: translateX(0) translateY(0);
-    opacity: 0.55;
+
+  .canvasOnly:hover,
+  .popoverFoot button:not(:disabled):hover {
+    background: var(--field);
   }
 }
 
+/* Small laptops */
+@media (max-width: 1180px) {
+  :root {
+    --left: 268px;
+    --right: 208px;
+    --edge: 12px;
+  }
+}
+
+/* -------------------------------------------------------- Phone layout -- */
+
+.tabs {
+  display: none;
+}
+
+@media (max-width: 900px) {
+  :root {
+    --row: 38px;
+    --pad: 14px;
+    --dock: 316px;
+  }
+
+  .app {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) clamp(158px, 43vw, 260px);
+    grid-template-rows: minmax(0, 1fr) auto;
+    padding-top: env(safe-area-inset-top, 0px);
+  }
+
+  .stage {
+    position: relative;
+    inset: auto;
+    grid-area: 1 / 1;
+  }
+
+  .stage > .cams {
+    position: absolute;
+    inset: 0 0 auto;
+    z-index: 2;
+    display: flex;
+  }
+
+  .stage > .cams button {
+    height: 44px;
+  }
+
+  .controlPanel > .cams,
+  .canvasOnly,
+  .meters {
+    display: none;
+  }
+
+  .panel {
+    position: static;
+    width: auto;
+    max-height: none;
+    border: 0;
+    transform: none;
+    background: #000;
+  }
+
+  .signalPanel {
+    grid-area: 1 / 2;
+    min-height: 0;
+    border-left: 1px solid var(--line);
+  }
+
+  .signalPanel > h2 {
+    display: flex;
+    align-items: center;
+    height: 44px;
+    padding: 0 var(--pad);
+  }
+
+  .signalHead {
+    height: 32px;
+  }
+
+  .dots {
+    width: 44px;
+    height: 44px;
+  }
+
+  .dropdown {
+    height: 36px;
+  }
+
+  .choice,
+  .popoverFoot button {
+    min-height: 40px;
+  }
+
+  .dock {
+    grid-area: 2 / 1 / 3 / 3;
+    display: flex;
+    flex-direction: column;
+    border-top: 1px solid var(--line);
+  }
+
+  .dock > .panel {
+    height: min(var(--dock), 44vh);
+    overflow-y: auto;
+    overscroll-behavior: contain;
+  }
+
+  .dock:not([data-tab="input"]) > .inputPanel,
+  .dock[data-tab="input"] > .controlPanel,
+  .dock[data-tab="avatar"] .section:not([data-section="avatar"]),
+  .dock[data-tab="ani"] .section:not([data-section="ani"]),
+  .dock[data-tab="lighting"] .section:not([data-section="lighting"]) {
+    display: none;
+  }
+
+  .inputPanel {
+    display: flex;
+    flex-direction: column;
+  }
+
+  .sourceSwitch {
+    height: 48px;
+  }
+
+  .inputView {
+    flex: 1;
+    height: auto;
+    min-height: 0;
+  }
+
+  /* The tab already says which section this is */
+  .section {
+    gap: 0;
+    padding: 5px var(--pad);
+    border: 0;
+  }
+
+  .section > h2 {
+    display: none;
+  }
+
+  .rowGroup + .rowGroup {
+    padding-top: 0;
+    border-top: 0;
+  }
+
+  .choices.isLarge {
+    gap: 6px;
+    padding: 6px 0;
+  }
+
+  .choices.isLarge .choice {
+    min-height: 60px;
+    padding: 0 14px;
+  }
+
+  .tabs {
+    display: flex;
+    border-top: 1px solid var(--line);
+    padding-bottom: env(safe-area-inset-bottom, 0px);
+  }
+
+  .tabs button {
+    flex: 1;
+    height: 50px;
+    font-size: 13px;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+    color: var(--muted);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  * {
+    transition: none !important;
+  }
+}

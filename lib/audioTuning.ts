@@ -4,6 +4,7 @@
 import type { ParameterId, ParameterSettings, ParameterSettingsMap } from "./parameterStorage";
 import type { AudioFeatures } from "../components/AudioController";
 import { mapParameter } from "./parameterMapping";
+import { levelSource } from "./autoGain";
 
 /**
  * Unified parameter computation: single source of truth for all 10 UI parameters
@@ -552,7 +553,14 @@ export function computeUiParameters(
     // Apply mapping layer: RAW -> MAPPED
     // For Beat, Kick, Density, Noise, Motion, Brightness: identity mapping (MAPPED = RAW)
     // For other parameters: uses their mapping config (or identity if not configured)
-    const mapped = mapParameter(paramId, raw, dtSec);
+    let mapped = mapParameter(paramId, raw, dtSec);
+
+    // Automatic gain: recent peaks of each source reach the top of its range after the fixed
+    // gain below (1.5 for the first four, 1.75 for the rest). Beat and Kick are on/off pulses,
+    // and World Data is already calibrated per source, so those keep their level.
+    if (!isWorldData && paramId !== "Beat" && paramId !== "Kick") {
+      mapped = levelSource(paramId, mapped, BYPASS_MAPPED_PROCESSING.has(paramId) ? 0.57 : 0.66, nowMs);
+    }
     
     // Get settings (default to sensitivity 0.5, invert false, HIG false)
     const settings = uiParamSettings[paramId] || { sensitivity: 0.5, invert: false, HIG: false };
