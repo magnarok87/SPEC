@@ -122,8 +122,6 @@ const DEFAULT_CAMERA_PRESETS: Record<string, { pos: { x: number; y: number; z: n
   cam3: { pos: { x: 0, y: 1.46, z: 0.4 }, targetY: 1.46 },
 };
 
-export type MouseMode = "camera" | "model";
-
 type RendererCanvasProps = {
   modelUrl?: string; // DEPRECATED: Use selectedAvatarId instead
   selectedAvatarId?: string; // Avatar ID selected by user (triggers transition with 2s delay)
@@ -191,8 +189,6 @@ type RendererCanvasProps = {
   
   /** When true, shows wireframe overlay on top of avatar (overlay only, avatar materials unchanged) */
   wireframeEnabled?: boolean;
-  /** What the mouse does over the avatar: turns the camera, or leans gravity so the figure sways */
-  mouseMode?: MouseMode;
   /** Realism lab switches (null = the earlier version, see lib/render/lab/settings.ts) */
   labState?: LabState | null;
   /** Rotation speed 0..1: 0 = off, 1 = 1 revolution per second (360° in 1s). Delta-time based. */
@@ -375,7 +371,6 @@ export default function RendererCanvas({
   onAvatarLoadStart,
   onAvatarLoadProgress,
   onAvatarLoadComplete,
-  mouseMode = "camera",
   enableOrbitControls = true,
   isCanvasOnly = false,
   logMorphTargets = true,
@@ -643,9 +638,6 @@ export default function RendererCanvas({
   labStateRef.current = labState;
   // Outlives a reload of the model, like the wireframe material it is part of
   const [gravityPull] = useState(() => new GravityPull());
-  useEffect(() => {
-    gravityPull.active = mouseMode === "model" && !isCanvasOnly;
-  }, [gravityPull, mouseMode, isCanvasOnly]);
   const [webglMissing, setWebglMissing] = useState(false);
   const wireframeEnabledRef = useRef(wireframeEnabled);
   wireframeEnabledRef.current = wireframeEnabled;

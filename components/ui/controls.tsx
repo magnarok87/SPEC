@@ -51,21 +51,26 @@ export function SliderRow({
 export function Switch({
   label,
   hint,
+  hideLabel,
   checked,
   onChange,
 }: {
   label: string;
   hint?: string;
+  /** Only the switch is seen. The label is still read aloud, and shown when the mouse rests on it. */
+  hideLabel?: boolean;
   checked: boolean;
   onChange: (checked: boolean) => void;
 }) {
   return (
-    <label className="switch">
-      <span className="switchText">
-        {label}
-        {hint && <small>{hint}</small>}
-      </span>
-      <input type="checkbox" role="switch" checked={checked} onChange={(e) => onChange(e.target.checked)} />
+    <label className="switch" title={hideLabel ? label : undefined}>
+      {!hideLabel && (
+        <span className="switchText">
+          {label}
+          {hint && <small>{hint}</small>}
+        </span>
+      )}
+      <input type="checkbox" role="switch" aria-label={hideLabel ? label : undefined} checked={checked} onChange={(e) => onChange(e.target.checked)} />
     </label>
   );
 }

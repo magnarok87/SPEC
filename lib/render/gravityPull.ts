@@ -2,7 +2,7 @@ import * as THREE from "three";
 import type { OrbitControls } from "three/addons/controls/OrbitControls.js";
 
 /**
- * Mouse mode "Model": press on the avatar and drag, and gravity leans that way.
+ * Press on the avatar with the mouse and drag, and gravity leans that way.
  *
  * The region around the pointer sways after it like jelly and fades out into the rest of the figure. What is further
  * away follows a little later, so a slow wave runs outwards, and it all swings back when let go.
@@ -52,8 +52,6 @@ if ( uPullOn > 0.0 ) {
 `;
 
 export class GravityPull {
-  /** Mouse mode "Model" */
-  active = false;
   /** Where the drag wants the figure, or null when let go */
   private goal: THREE.Vector3 | null = null;
   private readonly now = new THREE.Vector3();
@@ -189,7 +187,8 @@ export class PullPointer {
     const signal = this.off.signal;
     // Before OrbitControls sees it
     el.addEventListener("pointerdown", (e) => {
-      if (!pull.active || e.button !== 0 || this.held) return;
+      // A finger always turns the camera: the avatar fills a phone, and there is little beside it to drag
+      if (e.pointerType === "touch" || e.button !== 0 || this.held) return;
       const box = el.getBoundingClientRect();
       const hit = this.pick((e.clientX - box.left) / box.width, (e.clientY - box.top) / box.height);
       if (!hit) return;

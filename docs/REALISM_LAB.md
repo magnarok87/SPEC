@@ -46,8 +46,8 @@ To add a move: add its name to `BODY_MOVES` and use its value in `pose()`.
 - A shader can use 16 textures, so the three wrinkle sets share one picture.
 - Only one `HEAD_Ticks` shape is shown at a time. They are whole-head turns and cannot be added together.
 
-## Mouse mode
+## Mouse
 
-`Mouse: Camera | Model` in the panel, computers only. In Model, press on the avatar and drag: the region around the pointer sways and swings back (`lib/render/gravityPull.ts`). Drag beside the avatar to move the camera. Points are moved by their place in the room alone, so skin and garments stay together.
+Press on the avatar and drag: the region around the pointer sways and swings back (`lib/render/gravityPull.ts`). Drag beside the avatar to move the camera. Touch always moves the camera. Points are moved by their place in the room alone, so skin and garments stay together.
 
 The older avatar files have stockings without the `Fitness` shape. `lib/render/borrowSkinShapes.ts` takes it from the skin when the model loads.

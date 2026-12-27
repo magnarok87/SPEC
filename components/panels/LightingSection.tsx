@@ -87,8 +87,10 @@ function LightingSection({
 }) {
   return (
     <section className="section" data-section="lighting">
-      <h2>Lightning</h2>
-      <Switch label="Wireframe" checked={wireframe} onChange={onWireframe} />
+      <div className="sectionHead">
+        <h2>Lightning</h2>
+        <Switch label="Wireframe" hideLabel checked={wireframe} onChange={onWireframe} />
+      </div>
       <div className="rowGroup">
         {LIGHTS.map(({ id, label }) =>
           lights[id] ? <LightRow key={id} id={id} label={label} config={lights[id]} computed={computed} onUpdate={onUpdate} /> : null

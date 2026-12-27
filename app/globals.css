@@ -159,6 +159,17 @@ button:disabled {
   margin-bottom: 2px;
 }
 
+.sectionHead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+/* The heading keeps its height, while the switch is easy to hit */
+.sectionHead .switch {
+  margin: -8px 0;
+}
+
 .rowGroup {
   display: grid;
 }
@@ -409,17 +420,6 @@ input[type="range"]:disabled {
 .cams button[aria-pressed="true"],
 .tabs button[aria-pressed="true"] {
   color: var(--accent);
-}
-
-.cams.mouse {
-  align-items: center;
-  border-top: 1px solid var(--line);
-}
-
-.cams.mouse span {
-  flex: 1;
-  text-align: center;
-  color: var(--muted);
 }
 
 .stage > .cams {
