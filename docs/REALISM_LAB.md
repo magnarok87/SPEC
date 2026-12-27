@@ -13,7 +13,7 @@ How the avatar is drawn and moved on computers. Phones keep the earlier version 
 
 Effect names: `wrinkles scatter pores eyes mouth light tone lens film expressions timing alive body`. Turn Wireframe off to see the skin.
 
-With `npm run dev` the model is read from `public/models/Female-realism-v1.glb`. The website reads it from Vercel Blob, folder `models`, same file name. `NEXT_PUBLIC_LAB_MODEL_URL` overrides both. If the file is missing, today's model is used.
+With `npm run dev` the model is read from `public/models/Female-realism-v2.glb`. The website reads it from Vercel Blob, folder `models`, same file name. `NEXT_PUBLIC_LAB_MODEL_URL` overrides both. If the file is missing, today's model is used.
 
 ## Where things are
 
@@ -33,6 +33,8 @@ With `npm run dev` the model is read from `public/models/Female-realism-v1.glb`.
 The names are in `BODY_MOVES` in `settings.ts`. Each one is offered in the Connect menus as `BODY_<name>`. The audio pipeline treats them as ordinary shapes from 0 to 1, so INV, HIG, ART, Loop and Random work without extra code.
 
 `body.ts` moves the finished place of each skin bone right before the frame is drawn, on top of REST or a clip, and stores nothing. The feet stay where the clip put them and the knees bend. Hips, Step, Twist, Lean, Arms pump and Head tilt change side on each new hit.
+
+The moves also drive Wiggle, through `carried` in `body.ts`. This works in REST too, where the movement dies out faster.
 
 To add a move: add its name to `BODY_MOVES` and use its value in `pose()`.
 

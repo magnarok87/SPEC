@@ -130,6 +130,11 @@ export class RealismLab {
     this.body?.apply(this.state.body, dt);
   }
 
+  /** Movement of chest and hips from the body moves, for Wiggle. null when there are none. */
+  get carried() {
+    return this.state.body ? this.body?.carried ?? null : null;
+  }
+
   /** REST: no animation chosen. She keeps still apart from what the sound asks for. */
   setResting(resting: boolean) {
     if (this.motion) this.motion.resting = resting;

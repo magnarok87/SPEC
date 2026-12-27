@@ -69,6 +69,9 @@ export class BodyMotion {
   private readonly spine: THREE.Object3D[] = [];
   private readonly sides: Record<"L" | "R", Side> | null = null;
   private moved = false;
+  /** How far the moves have taken chest and hips, for the wiggle of the soft parts */
+  readonly carried = { chest: new THREE.Vector3(), hips: new THREE.Vector3() };
+  private readonly soft: { chest: THREE.Object3D[]; hips: THREE.Object3D[] } = { chest: [], hips: [] };
   /** Always the same side and no swinging, so that pictures can be compared */
   still = false;
 
@@ -91,6 +94,8 @@ export class BodyMotion {
       return;
     }
     this.sides = sides;
+    for (const s of ["L", "R"]) if (named.has(`breast${s}`)) this.soft.chest.push(named.get(`breast${s}`)!);
+    for (const s of ["left", "right"]) if (named.has(`but_${s}`)) this.soft.hips.push(named.get(`but_${s}`)!);
     // To the audio pipeline a move is a shape on a mesh that is never drawn
     const stand = { name: "Body moves", uuid: "body-moves", morphTargetInfluences: this.amounts } as unknown as THREE.Mesh;
     BODY_MOVES.forEach((move, index) => {
@@ -131,6 +136,8 @@ export class BodyMotion {
     this.past.push({ t: this.time, v: wave });
     while (this.past.length > 1 && this.past[1].t < this.time - 0.3) this.past.shift();
     if (this.past.some((p) => Math.abs(p.v) > 1e-3)) busy = Math.max(busy, 0.01);
+    this.carried.chest.set(0, 0, 0);
+    this.carried.hips.set(0, 0, 0);
     if (busy > 0) this.pose(busy);
   }
 
@@ -277,6 +284,14 @@ export class BodyMotion {
       now[`shin${s}`] = rigid(shin, k, knee);
       now[`kneecap${s}`] = rigid(thigh.clone().slerp(shin, 0.5), k, knee);
       now[`foot${s}`] = rigid(turn(0.45 * lift, 0, 0), a, ankle);
+    }
+
+    for (const [where, part] of [["chest", "spine3"], ["hips", "spine0"]] as const) {
+      const from = V();
+      for (const b of this.soft[where]) from.add(place(b));
+      if (!this.soft[where].length) continue;
+      from.divideScalar(this.soft[where].length);
+      this.carried[where].copy(from).applyMatrix4(now[part]).sub(from);
     }
 
     for (const { bone, part } of this.bones) {

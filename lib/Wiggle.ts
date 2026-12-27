@@ -20,6 +20,10 @@ export interface WiggleParams {
 
 export interface WiggleUpdateOptions {
   mode?: "REST" | "ANIM"; // Mode for baseline handling
+  /** Extra movement of chest and hips that is not in the bones themselves (world, meters) */
+  moved?: { chest: THREE.Vector3; hips: THREE.Vector3 };
+  /** Extra damping, so the movement dies out sooner */
+  settle?: number;
 }
 
 export interface WiggleController {
@@ -539,6 +543,7 @@ export function createWiggleController(options?: WiggleParams): WiggleController
       } else if (hasPrevFrame) {
         // ANIM mode: measure parent world velocity
         parentBone.getWorldPosition(tempParentWorldPos);
+        if (updateOptions?.moved) tempParentWorldPos.add(updateOptions.moved.chest);
         tempParentWorldVel.subVectors(tempParentWorldPos, prevParentWorldPos).divideScalar(dtStable);
         parentVelMag = tempParentWorldVel.length();
         
@@ -601,6 +606,7 @@ export function createWiggleController(options?: WiggleParams): WiggleController
         // First frame: initialize (measure now, or the next frame sees a jump from the origin)
         hasPrevFrame = true;
         parentBone.getWorldPosition(tempParentWorldPos);
+        if (updateOptions?.moved) tempParentWorldPos.add(updateOptions.moved.chest);
         tempTargetOffsetLocalL.set(0, 0, 0);
         tempTargetOffsetLocalR.set(0, 0, 0);
       }
@@ -624,6 +630,7 @@ export function createWiggleController(options?: WiggleParams): WiggleController
         } else if (hasButPrevFrame) {
           // ANIM mode: measure butt parent world velocity
           butParentBone.getWorldPosition(tempButParentWorldPos);
+          if (updateOptions?.moved) tempButParentWorldPos.add(updateOptions.moved.hips);
           tempButParentWorldVel.subVectors(tempButParentWorldPos, prevButParentWorldPos).divideScalar(dtStable);
           butParentVelMag = tempButParentWorldVel.length();
           
@@ -684,6 +691,7 @@ export function createWiggleController(options?: WiggleParams): WiggleController
           // First frame: initialize (see breast)
           hasButPrevFrame = true;
           butParentBone.getWorldPosition(tempButParentWorldPos);
+          if (updateOptions?.moved) tempButParentWorldPos.add(updateOptions.moved.hips);
           tempTargetOffsetLocalButLeft.set(0, 0, 0);
           tempTargetOffsetLocalButRight.set(0, 0, 0);
         }
@@ -697,7 +705,8 @@ export function createWiggleController(options?: WiggleParams): WiggleController
     // ========================================================================
       // SPRING INTEGRATION (WiggleSpring-style)
     // ========================================================================
-      const { stiffness, damping } = getSpringParams(reactivity);
+      const { stiffness, damping: baseDamping } = getSpringParams(reactivity);
+      const damping = baseDamping + (updateOptions?.settle ?? 0);
       
       // Spring force: F = -k * (current - target) - c * velocity
       // Update velocity: v += F * dt

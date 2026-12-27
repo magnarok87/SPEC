@@ -1,6 +1,6 @@
 # Avatar export
 
-Makes `Female-realism-v1.glb` from today's GLB and the full source model. The source files are only read. Work on copies.
+Makes `Female-realism-v2.glb` from today's GLB and the full source model. The source files are only read. Work on copies.
 
 You need Blender 4.3 or newer and Python 3.11 with `numpy scipy pillow`.
 
@@ -11,7 +11,7 @@ blender -b --factory-startup --enable-autoexec work.blend   --python dump_blend.
 
 # 2. Build the GLB files. Takes about 20 seconds.
 python build_glb.py --base Female-lossless.glb --source source.npz --work work.npz \
-  --textures Character_TTC01_Textures --out Female-realism-v1.glb
+  --textures Character_TTC01_Textures --out Female-realism-v2.glb
 ```
 
 - `source.blend`: a copy of `girl-rigged/Character_TTC01_V2.blend`
@@ -19,6 +19,7 @@ python build_glb.py --base Female-lossless.glb --source source.npz --work work.n
 - `Character_TTC01_Textures`: the unpacked `girl-rigged/Character_TTC01_Textures.rar`
 - `--keep Dress` keeps the dress, for test pictures
 - `--edge 6` splits curved head edges longer than 6 mm; `0` turns it off. The build stops if splitting leaves a crack.
+- `--bulge 0.4` does the same for the body, where the curve rises more than 0.4 mm above an edge, at rest or with a slider at full. Head, body, arms and legs are split as one surface.
 
 ## What changes
 
@@ -32,5 +33,10 @@ Added:
 - `FX_Head_Yaw/Pitch/Roll`: 1 = 10 degrees. `FX_Eye_X/Y`: gaze
 - Meshes `EyeOcclusion` and `TearLine`
 - Skin maps, listed in `scene.extras.specTextures`
+
+Changed:
+
+- Underwear follows the skin under it: same shapes, same bones. Tapes move as stiff pieces and keep their outline.
+- The edges there were before splitting lie last in each index list as triangles without area (`extras.wireStart`). The wireframe draws only those.
 
 Removed: outfits not worn, bones that move nothing, white vertex colours and the default weight on `Male`.

@@ -1,7 +1,7 @@
 """Step 2 of the avatar export: today's GLB + the full source model -> a new GLB.
 
 python build_glb.py --base Female-lossless.glb --source source.npz --work work.npz --textures DIR --out Female-realism.glb
-                    [--keep Dress,Sneakers] [--edge 6]
+                    [--keep Dress,Sneakers] [--edge 6] [--bulge 0.4]
 
 Everything SPEC uses today is kept under the same names: morphs, bones, materials and clips.
 Added: right-hand and corrective shapes (CC_*), jaw and head motion (FX_*), tear line, eye occlusion,
@@ -24,6 +24,7 @@ for f in ("base", "source", "work", "textures", "out"):
     ap.add_argument("--" + f, required=True)
 ap.add_argument("--keep", default="", help="garments to keep besides Tapes and Underwear")
 ap.add_argument("--edge", type=float, default=6, help="split curved head edges longer than this, in mm. 0 = off")
+ap.add_argument("--bulge", type=float, default=0.4, help="split body edges the curve rises more than this above, in mm")
 opt = ap.parse_args()
 
 G, SRC, WORK = Reader(opt.base), np.load(opt.source), np.load(opt.work)
@@ -208,9 +209,18 @@ class Prim:
         self.shapes[name] = (d, np.where(np.abs(dn).max(1, keepdims=True) > 2e-3, dn, 0))
 
 
-def split_long_edges(p, limit, rounds=3, min_angle=np.radians(4)):
+SLIDERS = ("Chest", "Butt", "Fitness", "Fat")
+
+
+def split_long_edges(p, limit, rounds=3, min_angle=np.radians(4), bulge=None):
     """Rounds off visible corners: splits long edges on curved skin and puts the new point on the curve.
-    Existing points stay where they are, and open borders are left alone, so everything still fits."""
+    Existing points stay where they are, and open borders are left alone, so everything still fits.
+
+    `limit` is for triangles tagged as head. Elsewhere an edge is split when the curve rises more than `bulge`
+    above it, at rest or with a body slider at full. p.tag follows the triangles; p.wire the edges there were before."""
+    if not hasattr(p, "tag"):
+        p.tag = np.zeros(len(p.index), int)
+    p.wire = np.unique(np.sort(np.concatenate([p.index[:, [0, 1]], p.index[:, [1, 2]], p.index[:, [2, 0]]]), 1), axis=0)
     names = list(p.shapes)
     for _ in range(rounds):
         _, weld = np.unique(np.round(p.pos * 1e6).astype("i8"), axis=0, return_inverse=True)
@@ -229,7 +239,18 @@ def split_long_edges(p, limit, rounds=3, min_angle=np.radians(4)):
         a, b = ue[:, 0], ue[:, 1]
         length = np.linalg.norm(wp[a] - wp[b], axis=1)
         bend = np.arccos(np.clip((wn[a] * wn[b]).sum(1), -1, 1))
-        split = (cnt > 1) & (length > limit) & (bend > min_angle) & (bend < np.radians(75))
+        curved = (cnt > 1) & (bend < np.radians(75))
+        split = curved & (length > limit) & (bend > min_angle)
+        if bulge:
+            is_head = np.zeros(len(ue), bool)
+            is_head[inv[np.tile(p.tag == 0, 3)]] = True
+            high = length * bend / 8
+            cn = np.maximum(np.bincount(weld, minlength=m), 1)[:, None]
+            for n in SLIDERS:
+                if n in p.shapes:
+                    q, r = wp + p.shapes[n][0][first], unit(wn + welded(p.shapes[n][1]) / cn)
+                    high = np.maximum(high, np.linalg.norm(q[a] - q[b], axis=1) * np.arccos(np.clip((r[a] * r[b]).sum(1), -1, 1)) / 8)
+            split = np.where(is_head, split, curved & (length > 0.007) & (high > bulge))
         if not split.any():
             break
         def curve(P, N):
@@ -274,8 +295,11 @@ def split_long_edges(p, limit, rounds=3, min_angle=np.radians(4)):
             jn.append([q[0] for q in top[:4]]); wt.append([q[1] / s for q in top[:4]])
         p.joints = np.r_[p.joints, np.array(jn, p.joints.dtype)]
         p.weights = np.r_[p.weights, np.array(wt, "f4")]
-        out = []
+        w = [lookup.get(e) for e in map(tuple, p.wire.tolist())]
+        p.wire = np.array([q for e, c in zip(p.wire.tolist(), w) for q in ([e] if c is None else [(e[0], c), (c, e[1])])])
+        out, tag = [], []
         for t in range(nt):
+            tag += [p.tag[max(t - 1, 0)]] * (len(out) - len(tag))  # what the triangle before became
             i0, i1, i2 = p.index[t].tolist()
             f0, f1, f2 = flags[t].tolist()  # plain booleans: numpy adds True + True to True
             key = lambda x, y: lookup[(x, y) if x < y else (y, x)]
@@ -293,8 +317,188 @@ def split_long_edges(p, limit, rounds=3, min_angle=np.radians(4)):
             else:
                 m1 = key(i1, i2)
                 out += [(m0, i1, m1), (i0, m0, m1), (i0, m1, i2)]
-        p.index = np.array(out, "u4")
+        tag += [p.tag[nt - 1]] * (len(out) - len(tag))
+        p.index, p.tag = np.array(out, "u4"), np.array(tag)
     return p
+
+
+def joined(prims):
+    """Several materials as one surface. Tag = which one each triangle came from."""
+    n = np.cumsum([0] + [len(p.pos) for p in prims])
+    cat = lambda f: np.concatenate([f(p) for p in prims])
+    q = Prim("", np.concatenate([p.index + n[i] for i, p in enumerate(prims)]), cat(lambda p: p.pos), cat(lambda p: p.nor), cat(lambda p: p.uv),
+             cat(lambda p: p.joints), cat(lambda p: p.weights), cat(lambda p: p.tangent) if all(p.tangent is not None for p in prims) else None)
+    nothing = lambda p: (np.zeros_like(p.pos), np.zeros_like(p.pos))
+    for k in dict.fromkeys(k for p in prims for k in p.shapes):
+        parts = [p.shapes.get(k) or nothing(p) for p in prims]
+        q.shapes[k] = tuple(np.concatenate([x[c] for x in parts]) for c in (0, 1))
+    q.tag = np.concatenate([np.full(len(p.index), i) for i, p in enumerate(prims)])
+    return q
+
+
+def separated(q, prims):
+    """The surface back to its materials, each with the shapes it had"""
+    for i, p in enumerate(prims):
+        t = q.index[q.tag == i]
+        use, index = np.unique(t, return_inverse=True)
+        new = np.full(len(q.pos), -1)
+        new[use] = np.arange(len(use))
+        p.index = index.reshape(-1, 3).astype("u4")
+        w = new[q.wire]
+        p.wire = w[(w >= 0).all(1)]
+        p.pos, p.nor, p.uv, p.joints, p.weights = q.pos[use], q.nor[use], q.uv[use], q.joints[use], q.weights[use]
+        p.tangent = None if q.tangent is None else q.tangent[use]
+        p.shapes = {k: tuple(x[use] for x in q.shapes[k]) for k in p.shapes}
+
+
+def interpolate(q, tri, bary, a):
+    return (a[q.index[tri]] * bary[..., None]).sum(1)
+
+
+class Skin:
+    """The surface of the body, to find the nearest point on"""
+
+    def __init__(self, q, P, samples=500000):
+        self.q, self.P = q, P
+        A, B, C = (P[q.index[:, k]] for k in range(3))
+        self.N = unit(np.cross(B - A, C - A))
+        area = np.linalg.norm(np.cross(B - A, C - A), axis=1)
+        rng = np.random.default_rng(1)
+        self.tri = rng.choice(len(area), samples, p=area / area.sum())
+        u = rng.random((samples, 2))
+        u[u.sum(1) > 1] = 1 - u[u.sum(1) > 1]
+        self.X = A[self.tri] + u[:, :1] * (B - A)[self.tri] + u[:, 1:] * (C - A)[self.tri]
+        self.tree = cKDTree(self.X)
+
+    def nearest(self, G, N):
+        """Triangle and place in it, on the side of the skin that faces the same way as the cloth"""
+        d, i = self.tree.query(G, 48)
+        d = d + 0.05 * ((self.N[self.tri[i]] * N[:, None]).sum(-1) < 0.2)
+        t = self.tri[i[np.arange(len(G)), d.argmin(1)]]
+        A, B, C = (self.P[self.q.index[t, k]] for k in range(3))
+        e, f, g = B - A, C - A, G - A
+        ee, ef, ff, ge, gf = (e * e).sum(1), (e * f).sum(1), (f * f).sum(1), (g * e).sum(1), (g * f).sum(1)
+        den = np.maximum(ee * ff - ef * ef, 1e-18)
+        v, w = (ff * ge - ef * gf) / den, (ee * gf - ef * ge) / den
+        b = np.clip(np.stack([1 - v - w, v, w], 1), 0, 1)
+        return t, b / b.sum(1, keepdims=True)
+
+
+def smooth_skin(q, P):
+    """Normals across material borders too"""
+    _, w = np.unique(np.round(q.pos * 1e6).astype("i8"), axis=0, return_inverse=True)
+    w = w.ravel()
+    n = np.zeros((w.max() + 1, 3))
+    t = q.index
+    f = np.cross(P[t[:, 1]] - P[t[:, 0]], P[t[:, 2]] - P[t[:, 0]])
+    for c in range(3):
+        np.add.at(n, w[t[:, c]], f)
+    return unit(n)[w]
+
+
+def dress(p, before, after, gap=0.0009, evener=3, stiff=False):
+    """Fastens cloth to the skin: every point keeps its height above the same spot, whatever the body does.
+    `before` is the skin the cloth was made for, `after` the rounded one. Shapes and bone weights come from the skin.
+    `stiff` is for tape: each piece moves as a whole and keeps its outline."""
+    if not stiff:
+        split_long_edges(p, 0.005, min_angle=np.radians(2))
+    _, w = np.unique(np.round(p.pos * 1e6).astype("i8"), axis=0, return_inverse=True)
+    w = w.ravel()
+    m = w.max() + 1
+    first = np.zeros(m, "i8")
+    first[w] = np.arange(len(w))
+    G = p.pos[first]
+    N = np.zeros((m, 3))
+    np.add.at(N, w, p.nor)
+    N = unit(N)
+    e = np.unique(np.sort(np.concatenate([w[p.index[:, [0, 1]]], w[p.index[:, [1, 2]]], w[p.index[:, [2, 0]]]]), 1), axis=0)
+    e = e[e[:, 0] != e[:, 1]]
+    degree = np.maximum(np.bincount(e.ravel(), minlength=m), 1)[:, None]
+
+    side = G[:, 0] > G[:, 0].mean()
+
+    def even(a):
+        if stiff:  # the nearest movement that neither bends nor stretches the piece
+            a = a.copy()
+            for s in (side, ~side):
+                c, d = G[s] - G[s].mean(0), G[s] + a[s]
+                U, _, Vt = np.linalg.svd(c.T @ (d - d.mean(0)))
+                R = Vt.T @ np.diag([1, 1, np.sign(np.linalg.det(Vt.T @ U.T))]) @ U.T
+                a[s] = c @ R.T + d.mean(0) - G[s]
+            return a
+        for _ in range(evener):
+            s = np.zeros_like(a)
+            np.add.at(s, e[:, 0], a[e[:, 1]])
+            np.add.at(s, e[:, 1], a[e[:, 0]])
+            a = 0.5 * a + 0.5 * s / degree
+        return a
+
+    def clear(P, skin, normals, height, times=6):
+        """Out of the skin wherever the cloth, or the middle of one of its triangles, is too close"""
+        T = w[p.index]
+        for _ in range(times):
+            push = np.zeros(m)
+            cn = smooth_normals(P, T)
+            for pts, nn, back in [(P, cn, None), (P[T].mean(1), unit(cn[T].sum(1)), T)]:
+                t, b = skin.nearest(pts, nn)
+                X, n = interpolate(skin.q, t, b, skin.P), unit(interpolate(skin.q, t, b, normals))
+                miss = np.maximum(0, height - ((pts - X) * n).sum(1))
+                if back is None:
+                    push = np.maximum(push, miss)
+                else:
+                    for c in range(3):
+                        np.maximum.at(push, back[:, c], miss)
+            if push.max() < 1e-5:
+                break
+            t, b = skin.nearest(P, cn)
+            out = unit(interpolate(skin.q, t, b, normals))
+            if stiff:
+                for s in (side, ~side):
+                    out[s], push[s] = unit(out[s].mean(0)), push[s].max()
+            P = P + out * push[:, None]
+        return P
+
+    t, b = before.nearest(G, N)
+    high = np.maximum(((G - interpolate(before.q, t, b, before.P)) * unit(interpolate(before.q, t, b, smooth_skin(before.q, before.P)))).sum(1), gap)
+    n0 = smooth_skin(after.q, after.P)
+    t, b = after.nearest(G, N)
+    X = interpolate(after.q, t, b, after.P)
+    rest = G if stiff else X + unit(interpolate(after.q, t, b, n0)) * high[:, None]
+    rest = clear(G + even(rest - G), after, n0, gap)  # the cloth moves evenly, or its folds would be lost
+    t, b = after.nearest(rest, N)
+    X, n = interpolate(after.q, t, b, after.P), unit(interpolate(after.q, t, b, n0))
+    lift = ((rest - X) * n).sum(1)
+    p.pos = rest[w]
+    made = p.shapes  # what the garment already had
+    p.shapes = {}
+
+    def sunk(P, skin, normals):
+        T = w[p.index]
+        pts = P[T].mean(1)
+        t, b = skin.nearest(pts, unit(smooth_normals(P, T)[T].sum(1)))
+        return (((pts - interpolate(skin.q, t, b, skin.P)) * unit(interpolate(skin.q, t, b, normals))).sum(1) < 0).mean()
+
+    for k, (d, _) in after.q.shapes.items():
+        if k.startswith(("FX_", "CC_", "HEAD_", "MOUTH", "BROW", "Brow", "CHEEK")) or np.linalg.norm(interpolate(after.q, t, b, d), axis=1).max() < 1e-4:
+            continue
+        Q = after.P + d
+        nq = smooth_skin(after.q, Q)
+        goal = interpolate(after.q, t, b, Q) + unit(interpolate(after.q, t, b, nq)) * lift[:, None]
+        ways, below = [rest + even(goal - rest)], Skin(after.q, Q)
+        if stiff and k in made and np.abs(made[k][0]).max() > 1e-4:
+            ways.append(rest + made[k][0][first])
+        ways = [clear(x, below, nq, (1.5 if stiff else 1) * gap, 15) for x in ways]
+        # tape keeps the shape made by hand unless it sinks into the skin. Soft cloth must follow the skin exactly,
+        # or it goes wrong when two sliders are used together
+        goal = ways[-1] if len(ways) == 1 or sunk(ways[-1], below, nq) <= sunk(ways[0], below, nq) + 0.002 else ways[0]
+        p.set(k, goal - rest, (rest, w[p.index]), w)
+    # the same bones as the skin below, the four strongest
+    J4, W4 = after.q.joints[after.q.index[t]].reshape(m, -1), (after.q.weights[after.q.index[t]] * b[..., None]).reshape(m, -1)
+    full = np.zeros((m, int(J4.max()) + 1))
+    np.add.at(full, (np.arange(m)[:, None], J4), W4)
+    top = np.argsort(-full, 1)[:, :4]
+    tw = np.take_along_axis(full, top, 1)
+    p.joints, p.weights = top[w].astype(p.joints.dtype), (tw / tw.sum(1, keepdims=True))[w].astype("f4")
 
 
 meshes = {}  # node name -> list of Prim
@@ -329,11 +533,26 @@ def open_edges(p):
     return int((np.unique(e, axis=0, return_counts=True)[1] == 1).sum())
 
 
-before, holes = len(head[0].index), open_edges(head[0])
+skin_parts = [head[0]] + rest  # one surface, so the borders between them are rounded alike
+whole = joined(skin_parts)
+old_skin, holes = Skin(whole, whole.pos.copy()), open_edges(whole)
+before = [len(p.index) for p in skin_parts]
 if opt.edge:
-    head[0] = split_long_edges(head[0], opt.edge / 1000)
-    assert open_edges(head[0]) == holes, "splitting left cracks in the head"
-print("head triangles", before, "->", len(head[0].index), "| body keeps", len(order), "of", len(names_of(J["meshes"][0])), "shapes; head has", len(head[0].shapes))
+    whole = joined(skin_parts)
+    split_long_edges(whole, opt.edge / 1000, bulge=opt.bulge / 1000)
+    assert open_edges(whole) == holes, "splitting left cracks in the skin"
+    separated(whole, skin_parts)
+new_skin = Skin(whole, whole.pos)
+for g in ("OUTFIT-Underwear", "OUTFIT-Tapes"):
+    for p in meshes[g]:
+        k, c = len(p.index), open_edges(p)
+        dress(p, old_skin, new_skin, stiff=g == "OUTFIT-Tapes")
+        assert open_edges(p) == c, "splitting left cracks in " + g
+        print(g, "triangles", k, "->", len(p.index), "shapes", list(p.shapes))
+    every = list(dict.fromkeys(n for p in meshes[g] for n in p.shapes))
+    for p in meshes[g]:
+        p.shapes = {n: p.shapes.get(n) or zero(p) for n in every}
+print("triangles", {p.material: (b, len(p.index)) for b, p in zip(before, skin_parts)}, "| body keeps", len(order), "of", len(names_of(J["meshes"][0])), "shapes; head has", len(head[0].shapes))
 meshes["Body"], meshes["Head"] = rest, head
 
 
@@ -518,7 +737,13 @@ def write_mesh(W, name, prims):
             a["JOINTS_0"] = W.accessor(np.where(p.weights > 0, remap[p.joints], 0).astype("u1" if len(joints) < 256 else "u2"), "VEC4", target=34962)
             a["WEIGHTS_0"] = W.accessor(p.weights.astype("f4"), "VEC4", target=34962)
         it = "u2" if len(p.pos) < 65535 else "u4"
-        q = {"attributes": a, "indices": W.accessor(p.index.ravel().astype(it), "SCALAR", target=34963), "material": add_material(p.material)}
+        index, extra = p.index, {}
+        if hasattr(p, "wire") and len(p.wire):
+            # The wireframe shows the edges there were before splitting. They lie last, as triangles without area:
+            # invisible on the skin, lines in the wireframe.
+            extra = {"extras": {"wireStart": int(index.size)}}
+            index = np.r_[index, p.wire[:, [0, 1, 1]].astype("u4")]
+        q = {"attributes": a, "indices": W.accessor(index.ravel().astype(it), "SCALAR", target=34963), "material": add_material(p.material), **extra}
         if shapes:
             q["targets"] = [{"POSITION": W.delta(p.shapes[s][0], 16), "NORMAL": W.delta(p.shapes[s][1], 8)} for s in shapes]
         out["primitives"].append(q)

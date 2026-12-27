@@ -59,5 +59,5 @@ export const labPanelWanted = (search: string) => new URLSearchParams(search).ha
 export const LAB_MODEL_URL =
   process.env.NEXT_PUBLIC_LAB_MODEL_URL ||
   (process.env.NODE_ENV === "production"
-    ? "https://n2ua1smvdnzlzemf.public.blob.vercel-storage.com/models/Female-realism-v1.glb"
-    : "/models/Female-realism-v1.glb");
+    ? "https://n2ua1smvdnzlzemf.public.blob.vercel-storage.com/models/Female-realism-v2.glb"
+    : "/models/Female-realism-v2.glb");

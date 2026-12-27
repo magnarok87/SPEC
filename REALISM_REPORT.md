@@ -3,6 +3,8 @@
 27. desember 2026. Merking: **[M]** målt eller sett i test, **[K]** kilde, **[R]** resonnert, ikke testet.
 
 > **Oppdatert 27. desember:** Versjonen er nå standard på datamaskin, med Porer på og Portrettlinse av etter ditt valg. Telefoner har den tidligere versjonen. `?lab` viser panelet, `?lab=old` viser den tidligere versjonen. Tallene og bildene under er fra testversjonen før dette.
+>
+> **Modell v2, ikke lagt ut ennå:** Rundere kropp, også med Chest, Butt, Fitness og Fat. Undertøyet følger huden: med alle fire på fullt ligger 1–2 % under huden mot 36 % før. Wiggle følger kroppsbevegelsene. 238 bilder/s i standardvisning mot 319 i den tidligere versjonen. Filen er 54,5 MB.
 
 ## Konklusjon
 

@@ -44,4 +44,4 @@ next-env.d.ts
 
 # Source model and local test model: never in git
 /girl-rigged/
-/public/models/Female-realism-v1.glb
+/public/models/Female-realism-v*.glb

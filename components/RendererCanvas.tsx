@@ -1604,6 +1604,18 @@ export default function RendererCanvas({
             } else {
               overlay = new THREE.Mesh(child.geometry, wireMat);
             }
+            // The rounded model says where the lines of the simpler surface lie, so the wireframe stays open
+            const wireStart: unknown = child.geometry.userData.wireStart;
+            if (typeof wireStart === "number" && child.geometry.index) {
+              child.geometry.clearGroups();
+              child.geometry.addGroup(0, wireStart, 0);
+              child.geometry.addGroup(wireStart, child.geometry.index.count - wireStart, 1);
+              overlay.material = [new THREE.MeshBasicMaterial({ visible: false }), wireMat];
+              // Those lines are only needed by the overlay
+              const geometry = child.geometry;
+              child.onBeforeRender = child.onBeforeShadow = () => geometry.setDrawRange(0, wireStart);
+              overlay.onBeforeRender = () => geometry.setDrawRange(0, Infinity);
+            }
             overlay.renderOrder = 999;
             overlay.frustumCulled = false;
             overlay.layers.set(0);
@@ -2063,7 +2075,13 @@ export default function RendererCanvas({
               const wiggleMode = (!activeAction || !animOnRef.current) ? "REST" : "ANIM";
 
               // Update wiggle (baseline-relative spring)
-              wiggleControllerRef.current.update(clampedDt, { mode: wiggleMode });
+              // The body moves of the lab count as movement too, also in REST
+              const moved = lab?.carried ?? undefined;
+              wiggleControllerRef.current.update(clampedDt, {
+                mode: moved ? "ANIM" : wiggleMode,
+                moved,
+                settle: moved && wiggleMode === "REST" ? 3 : 0,
+              });
             } catch (error) {
               // Never let wiggle crash the render loop
               if (process.env.NODE_ENV !== 'production') {
