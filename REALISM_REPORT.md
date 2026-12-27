@@ -2,6 +2,8 @@
 
 27. desember 2026. Merking: **[M]** målt eller sett i test, **[K]** kilde, **[R]** resonnert, ikke testet.
 
+> **Oppdatert 27. desember:** Versjonen er nå standard på datamaskin, med Porer på og Portrettlinse av etter ditt valg. Telefoner har den tidligere versjonen. `?lab` viser panelet, `?lab=old` viser den tidligere versjonen. Tallene og bildene under er fra testversjonen før dette.
+
 ## Konklusjon
 
 Den beste veien er å beholde dagens teknologi (three.js r182 med WebGL) og bruke mer av kildemodellen. Kilden har rynkekart, tynnhetskart, tåreflate, ekte kjeveåpning og 149 ansiktsformer. Dagens modell har 34 former og ingen av kartene.

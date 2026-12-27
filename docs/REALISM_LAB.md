@@ -1,13 +1,15 @@
 # Realism lab
 
-A test version of the avatar. It is only loaded when the address has `?lab`; without it nothing in the picture changes.
+How the avatar is drawn and moved on computers. Phones keep the earlier version with the smaller model.
 
 | Address | Shows |
 |---|---|
-| `/play?lab` | The best combination |
+| `/play` | Computers: the defaults, without the panel. Phones: the earlier version |
+| `/play?lab` | The defaults with the panel of switches, on phones too |
 | `/play?lab=none` | The new model with every effect off |
 | `/play?lab=eyes,wrinkles` | Only the named effects |
-| `/play?lab&labModel=today` | Today's model; effects that need the new maps stay off |
+| `/play?lab=old` | The earlier version |
+| `/play?lab&labModel=today` | The defaults on the earlier model |
 
 Effect names: `wrinkles scatter pores eyes mouth light tone lens film expressions timing alive body`. Turn Wireframe off to see the skin.
 

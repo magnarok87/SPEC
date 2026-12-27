@@ -187,7 +187,7 @@ type RendererCanvasProps = {
   
   /** When true, shows wireframe overlay on top of avatar (overlay only, avatar materials unchanged) */
   wireframeEnabled?: boolean;
-  /** Realism lab switches (only with ?lab in the address, see lib/render/lab/settings.ts) */
+  /** Realism lab switches (null = the earlier version, see lib/render/lab/settings.ts) */
   labState?: LabState | null;
   /** Rotation speed 0..1: 0 = off, 1 = 1 revolution per second (360° in 1s). Delta-time based. */
   rotationSpeed?: number;
@@ -845,7 +845,7 @@ export default function RendererCanvas({
       ["Ambient", ambient],
     ]);
 
-    // Realism lab: loaded only with ?lab in the address
+    // Realism lab: null on phones, which keep the earlier version
     const labStart = isCanvasOnly ? null : readLabState(window.location.search);
     const labModule = labStart ? import("@/lib/render/lab") : null;
     let lab: RealismLab | null = null;
@@ -1313,7 +1313,7 @@ export default function RendererCanvas({
       const doHandleError = (err: unknown) => {
         if (loadIdRef.current !== thisLoadId) return;
         if (fetchUrl !== urlToLoad && err instanceof Error && err.message === "HTTP 404") {
-          console.warn("[lab] The test model is not uploaded, using today's model");
+          console.warn("[lab] The new model is missing, using the earlier one");
           fetchUrl = urlToLoad;
           void loadWithRetry(fetchUrl);
           return;

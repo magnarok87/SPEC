@@ -19,7 +19,7 @@ import { computeUiParameters } from "../../lib/audioTuning";
 import { initCanvasStateSync, openCanvasOnlyWindow } from "../../lib/canvasStateSync";
 import AvatarLoadingBar from "../../components/AvatarLoadingBar";
 import RealismLabPanel from "../../components/RealismLabPanel";
-import { BODY_MOVES, readLabState, type LabState } from "../../lib/render/lab/settings";
+import { BODY_MOVES, labPanelWanted, readLabState, type LabState } from "../../lib/render/lab/settings";
 import { DEFAULT_LIGHT_CONFIGS, getLightConfigs, setLightConfigs, type LightConfigs } from "../../lib/lightStorage";
 import { computeAutoLighting } from "../../lib/lighting/lightingDirector";
 import { DataDrivers } from "../../lib/drivers/DataDrivers";
@@ -157,9 +157,13 @@ export default function PlayPage() {
   
   // Camera preset: cam1 | cam2 | cam3 (total, halvnær, nært forfra)
   const [activeCam, setActiveCam] = useState<CamId>("cam1");
-  // Realism lab (?lab). Read after mount: the server does not know the address.
+  // How the avatar is drawn (realism lab). Read after mount: the server does not know the address or the screen.
   const [labState, setLabState] = useState<LabState | null>(null);
-  useEffect(() => setLabState(readLabState(window.location.search)), []);
+  const [labPanel, setLabPanel] = useState(false);
+  useEffect(() => {
+    setLabState(readLabState(window.location.search));
+    setLabPanel(labPanelWanted(window.location.search));
+  }, []);
   /** Increments on every preset click so renderer resets camera to preset (also when re-clicking same preset) */
   const [presetClickToken, setPresetClickToken] = useState(0);
   /** Phone layout: which tab is open. The desktop layout shows everything at once. */
@@ -1315,7 +1319,7 @@ export default function PlayPage() {
     <main className="app">
       <div className="stage">
         <AvatarLoadingBar visible={isAvatarLoading} progress={avatarLoadProgress} />
-        {labState && <RealismLabPanel state={labState} onChange={setLabState} />}
+        {labPanel && labState && <RealismLabPanel state={labState} onChange={setLabState} />}
         <RendererCanvas
           labState={labState}
           modelUrl={activeAvatar.modelUrl}
