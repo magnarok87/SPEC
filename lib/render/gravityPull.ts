@@ -14,7 +14,7 @@ import type { OrbitControls } from "three/addons/controls/OrbitControls.js";
 //                                  skin    loose   tight
 const FEEL = {
   radius: /* metres, size        */ [0.014, 0.052, 0.026],
-  most: /*   metres, longest pull*/ [0.022, 0.080, 0.034],
+  most: /*   metres, longest pull*/ [0.022, 0.080, 0.026],
   lift: /*   out from the body   */ [0.35, 0.45, 0.6],
   follow: /* speed while held    */ [32, 16, 28],
   back: /*   swings/s, let go    */ [5, 2.0, 6.0],
@@ -23,7 +23,9 @@ const FEEL = {
   stay: /*   share that lingers  */ [0.14, 0.05, 0.0],
   folds: /*  wrinkles, 0 = none  */ [1.0, 1.0, 1.0],
 };
-const WIDE = { radius: 3, most: 3, folds: 0.35, flush: 0.4, eyes: 2.2 }; // without Shift: times the numbers above
+const WIDE = { radius: 3, most: 3, folds: 0.35, flush: 0.4, eyes: 2.2 }; // without Shift, skin: times the numbers above
+const WIDE_LOOSE = { radius: 2.2, most: 2 }; // without Shift, loose garments
+const WIDE_TIGHT = { radius: 1.8, most: 1.25 }; // without Shift, tight garments
 // Without Shift, on skin: the joints give in too. The skin stretches first, then the body comes after.
 const BODY = {
   share: 0.5, // how much of the drag the joints take, torso. 0 = the body stands still
@@ -104,12 +106,15 @@ vec3 grabMove( vec3 a, vec3 n ) {
     d -= uGrabNormal * 0.5 * min( dot( d, uGrabNormal ), 0.0 ); // may dip a little inwards as it wobbles
     return d;
   }
+  // Edges face up or inwards. They count as facing the grab, or they would hang on while the cloth beside them leaves.
+  n = normalize( mix( uGrabNormal, n, smoothstep( 0.0, 0.7, dot( n, uGrabNormal ) ) ) );
   d += n * grabFolds( a ) * length( uGrabWay ) * 0.2 * uGrab.w;
   d += n * 0.22 * length( d ); // cloth clears the curves it is drawn across
   // The body is in the way: slide along it, never into it
   float into = dot( d, n );
   d += n * 0.5 * ( sqrt( into * into + 0.01 * dot( d, d ) ) - into );
-  return d * smoothstep( -0.3, 0.4, dot( n, uGrabNormal ) );
+  // The far side of the body stays, told by how deep it lies and not by which way it faces
+  return d * ( 1.0 - smoothstep( 0.4 * uGrab.y + 0.01, 0.4 * uGrab.y + 0.11, - dot( a, uGrabNormal ) ) );
 }
 `;
 
@@ -430,7 +435,7 @@ class Grab {
     this.letLoose();
     this.kind = kind;
     this.wide = wide;
-    this.most = FEEL.most[kind] * (wide ? WIDE.most : 1);
+    this.most = FEEL.most[kind] * (wide ? [WIDE, WIDE_LOOSE, WIDE_TIGHT][kind].most : 1);
     this.held = true;
     const { mesh, index } = hit;
     let bone: THREE.Object3D = mesh;
@@ -465,7 +470,7 @@ class Grab {
     this.placeEyes(bone);
     u.uGrabMost.value = this.most;
     this.face = FACE.test(hit.material.name);
-    u.uGrab.value.set(1, FEEL.radius[kind] * (wide ? WIDE.radius : 1), kind ? 1 : 0, FEEL.folds[kind] * (wide ? WIDE.folds : 1));
+    u.uGrab.value.set(1, FEEL.radius[kind] * (wide ? [WIDE, WIDE_LOOSE, WIDE_TIGHT][kind].radius : 1), kind ? 1 : 0, FEEL.folds[kind] * (wide ? WIDE.folds : 1));
     // Garments follow the skin beneath them. The skin stays when a garment is pulled.
     for (const [material, m] of this.mine) m.uniform.value = kind === 0 ? (m.kind !== 3 || m.inside || (wide && !m.eye) ? 1 : 0) : material === hit.material ? 1 : 0;
     return true;
