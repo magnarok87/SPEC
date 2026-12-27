@@ -26,9 +26,11 @@ const FEEL = {
 const WIDE = { radius: 3, most: 3, folds: 0.35, flush: 0.4, eyes: 2.2 }; // without Shift: times the numbers above
 // Without Shift, on skin: the joints give in too. The skin stretches first, then the body comes after.
 const BODY = {
-  share: 0.5, // how much of the drag the joints take, head and torso. 0 = the body stands still
+  share: 0.5, // how much of the drag the joints take, torso. 0 = the body stands still
   limb: 0.85, // the same for arms, legs and neck
   skin: 0.018, // metres the skin of arms, legs and neck can be pulled. More, and the bone inside looks broken
+  head: 0.75, // how much of the drag neck and head take
+  face: 0.03, // metres the skin of the head can be pulled. Eyes, teeth and tongue stay behind it
   most: 0.11, // metres the body can be moved at the grabbed point
   leg: 0.05, // the same for legs. The foot stays on the floor
   follow: 7, // how soon it comes after. Lower = heavier
@@ -37,6 +39,7 @@ const BODY = {
 };
 const EYE_HOLD = [0.012, 0.055]; // metres from the middle of an eye: still inside the first, free outside the second
 const MOUTH = /teeth|tongue|nail/i; // cannot be grabbed with Shift, but follows the skin, or it would show through
+const FACE = /head|lash|brow|occlusion|tear/i; // SPEC colours these itself: they are moved, and their colour is never touched
 const EYES = /^eye(_|$|\.)/i; // names of the eyeballs
 const FLUSH = 1.0; // skin: pale where held, red around it and for a moment after. 0 = off
 const LOOSE = /dress|skirt|shirt|top|jacket|cloth/i; // names of loose garments
@@ -110,7 +113,7 @@ vec3 grabMove( vec3 a, vec3 n ) {
 }
 `;
 
-const GRAB_VERTEX = (normals: boolean) => /* glsl */ `
+const GRAB_VERTEX = (normals: boolean, light = false) => /* glsl */ `
 vGrabFrom = vec3( 1e3 );
 if ( uGrab.x > 0.0 && uGrabMine > 0.0 ) {
   vGrabFrom = ( modelMatrix * vec4( transformed, 1.0 ) ).xyz - uGrabAt;
@@ -121,6 +124,17 @@ if ( uGrab.x > 0.0 && uGrabMine > 0.0 ) {
   #endif
   vec3 grabStep = grabMove( vGrabFrom, grabN );
   mvPosition.xyz += ( viewMatrix * vec4( grabStep, 0.0 ) ).xyz;
+  ${
+    light
+      ? `{
+    vec3 gT = normalize( cross( grabN, abs( grabN.y ) < 0.9 ? vec3( 0.0, 1.0, 0.0 ) : vec3( 1.0, 0.0, 0.0 ) ) );
+    vec3 gB = cross( grabN, gT );
+    float gE = uGrab.y * 0.05;
+    vec3 gNew = cross( gT + ( grabMove( vGrabFrom + gT * gE, grabN ) - grabStep ) / gE, gB + ( grabMove( vGrabFrom + gB * gE, grabN ) - grabStep ) / gE );
+    vNormal = normalize( vNormal + ( viewMatrix * vec4( normalize( gNew + grabN * 0.15 ) - grabN, 0.0 ) ).xyz );
+  }`
+      : ""
+  }
   gl_Position = projectionMatrix * mvPosition;
   // The body stays when cloth is pulled across it. Cloth facing the viewer counts as a little nearer and the far side as a
   // little further away, so the body never pokes out.
@@ -209,12 +223,16 @@ class Body {
   private planted = true;
   /** An arm, a leg or the neck is held */
   limb = false;
+  head = false;
+  private readonly skeletons = new Set<THREE.Skeleton>();
   private readonly bent = new Map<THREE.Object3D, { q: THREE.Quaternion; p: THREE.Vector3; q1: THREE.Quaternion; p1: THREE.Vector3 }>();
 
   attach(root: THREE.Object3D) {
     this.restore();
     const named = new Map<string, THREE.Object3D>();
+    this.skeletons.clear();
     root.traverse((o) => {
+      if ((o as THREE.SkinnedMesh).isSkinnedMesh) this.skeletons.add((o as THREE.SkinnedMesh).skeleton);
       const name = o.name.replace(/[^\w-]/g, "");
       if (!(o as THREE.Mesh).isMesh && !named.has(name)) named.set(name, o);
     });
@@ -232,6 +250,7 @@ class Body {
     this.limb = !!bone && LIMB.test(bone.name);
     const above = new Set<THREE.Object3D>();
     for (let o = bone; o; o = o.parent) above.add(o);
+    this.head = !this.limb && [...above].some((o) => /spine\.?006$/.test(o.name));
     this.chain = this.joints.filter((j) => j.bones.some((b) => above.has(b)));
     this.planted = !this.chain.some((j) => j.leg && above.has(j.leg[1]));
   }
@@ -252,7 +271,7 @@ class Body {
     for (const j of this.joints) j.goal.set(0, 0, 0);
     if (!way || !this.chain.length) return;
     const most = this.chain.some((j) => j.leg) ? BODY.leg : BODY.most;
-    const share = this.limb ? BODY.limb : BODY.share, far = way.length() * share;
+    const share = this.limb ? BODY.limb : this.head ? BODY.head : BODY.share, far = way.length() * share;
     if (far < 1e-6) return;
     const want = way.clone().multiplyScalar((most * Math.tanh(far / most)) / way.length());
     const arms = this.chain.map((j) => (j.bones[0].updateWorldMatrix(true, false), at.clone().sub(placeOf(j.bones[0]))));
@@ -294,13 +313,20 @@ class Body {
       const foot = j.leg && this.planted ? { at: placeOf(j.leg[1]), turn: j.leg[1].getWorldQuaternion(new THREE.Quaternion()) } : null;
       const pivot = placeOf(j.bones[0]);
       const turn = new THREE.Quaternion().setFromAxisAngle(j.now.clone().divideScalar(angle), angle);
-      for (const b of j.bones) this.turn(b, turn, pivot);
+      for (const b of j.bones) {
+        // A bone that hangs under another one of this joint has already been turned with it
+        let carried = false;
+        for (let o = b.parent; o; o = o.parent) carried ||= j.bones.includes(o);
+        if (!carried) this.turn(b, turn, pivot);
+      }
       if (foot && j.leg) {
         const [shin, sole] = j.leg, knee = placeOf(shin);
         this.turn(shin, new THREE.Quaternion().setFromUnitVectors(placeOf(sole).sub(knee).normalize(), foot.at.clone().sub(knee).normalize()), knee);
         this.turn(sole, foot.turn.multiply(sole.getWorldQuaternion(new THREE.Quaternion()).invert()), placeOf(sole));
       }
     }
+    // Eyes, teeth and tongue get the same pose as the head, also if they were made ready earlier in the frame
+    if (any) for (const skeleton of this.skeletons) skeleton.update();
     return any;
   }
 
@@ -329,6 +355,8 @@ class Grab {
   private held = false;
   private kind: 0 | 1 | 2 = 0;
   private wide = false;
+  private waited = 0;
+  private face = false;
   private most = 1;
   private spot: { mesh: THREE.Mesh; index: number; bone: THREE.Object3D; bones: THREE.Object3D[]; turn: THREE.Quaternion; offset: THREE.Vector3; normal: THREE.Vector3 } | null = null;
   readonly body = new Body();
@@ -424,6 +452,7 @@ class Grab {
     spot.offset.copy(hit.at).sub(this.vertex(spot));
     this.body.hold(kind === 0 && wide ? bone : null);
     if (this.body.limb) this.most = Math.min(this.most, BODY.skin);
+    if (this.body.head) this.most = Math.min(this.most, BODY.face);
     // She may still be swinging back from the last pull
     const seen = this.spotAt(spot).at;
     this.body.restore();
@@ -435,6 +464,7 @@ class Grab {
     u.uGrabEyeEnd.value = EYE_HOLD[1] * (wide ? WIDE.eyes : 1);
     this.placeEyes(bone);
     u.uGrabMost.value = this.most;
+    this.face = FACE.test(hit.material.name);
     u.uGrab.value.set(1, FEEL.radius[kind] * (wide ? WIDE.radius : 1), kind ? 1 : 0, FEEL.folds[kind] * (wide ? WIDE.folds : 1));
     // Garments follow the skin beneath them. The skin stays when a garment is pulled.
     for (const [material, m] of this.mine) m.uniform.value = kind === 0 ? (m.kind !== 3 || m.inside || (wide && !m.eye) ? 1 : 0) : material === hit.material ? 1 : 0;
@@ -485,14 +515,30 @@ class Grab {
     for (const m of this.mine.values()) m.uniform.value = 0;
   }
 
+  /** Only notes the time. The rest happens as the frame is drawn, when animation and all else has had its say */
   update(dt: number) {
+    this.waited = Math.min(0.1, this.waited + dt);
+  }
+
+  /** Right before the scene is drawn */
+  begin() {
+    const dt = this.waited;
+    this.waited = 0;
+    if (dt > 0) this.step(dt);
+    else this.body.apply(0, this.held); // the same moment drawn once more
+  }
+
+  /** Right after: other code always finds the bones as it left them */
+  end() {
+    this.body.restore();
+  }
+
+  private step(dt: number) {
     const u = this.uniforms, s = this.spot, k = this.kind;
     this.body.restore();
     const still = s ? this.spotAt(s).at : null;
     this.body.aim(still ?? this.moved, still && this.held ? this.way.clone().add(this.moved) : null);
     const bent = this.body.apply(dt, this.held);
-    // Undone as soon as this frame is drawn, so other code that turns bones always finds them as it left them
-    if (bent) queueMicrotask(() => this.body.restore());
     if (!s || !still) return;
     const { turn, at } = this.spotAt(s);
     if (this.held) this.stretch(this.way.clone().add(this.moved).sub(at.clone().sub(still)));
@@ -522,7 +568,7 @@ class Grab {
       if (along.length() > 0.0005) u.uGrabAlong.value.copy(along.normalize());
       else if (Math.abs(u.uGrabAlong.value.dot(n)) > 0.05) u.uGrabAlong.value.set(n.y, -n.x, 0).addScaledVector(n, 1e-4).normalize();
     }
-    const hard = Math.min(1, now.length() / this.most) * (this.wide ? WIDE.flush : 1);
+    const hard = Math.min(1, now.length() / this.most) * (this.face ? 0 : this.wide ? WIDE.flush : 1);
     const flush = u.uGrabFlush;
     flush.value += ((this.held ? hard : 0) - flush.value) * (1 - Math.exp(-dt / (this.held ? 0.25 : 0.9)));
     if (!this.held && flush.value < 0.02 && now.length() < 0.0002 && u.uGrabLate.value.length() < 0.0002 && this.speed.length() < 0.002 && !bent) this.letLoose();
@@ -607,20 +653,21 @@ export class GravityPull {
     const baseKey = material.customProgramCacheKey();
     const lit = (material as THREE.MeshStandardMaterial).isMeshStandardMaterial === true;
     const grab = this.grab.register(material, kind, names.some((n) => MOUTH.test(n)), names.some((n) => EYES.test(n)));
+    const face = kind === 0 && names.some((n) => FACE.test(n));
     material.onBeforeCompile = (shader, renderer) => {
       base.call(material, shader, renderer);
       Object.assign(shader.uniforms, this.uniforms, grab);
       shader.vertexShader = shader.vertexShader
         .replace("#include <common>", "#include <common>\n" + PARS + "uniform vec3 uGrabAt;\n" + GRAB_PARS)
-        .replace("#include <project_vertex>", VERTEX(lit) + GRAB_VERTEX(lit));
-      if (lit && kind !== 3) {
+        .replace("#include <project_vertex>", VERTEX(lit) + GRAB_VERTEX(lit, lit && face));
+      if (lit && kind !== 3 && !face) {
         shader.fragmentShader = shader.fragmentShader
           .replace("#include <common>", "#include <common>\nuniform float uGrabMost, uGrabFlush;\n" + GRAB_PARS)
           .replace("#include <color_fragment>", GRAB_COLOUR(kind))
           .replace("#include <clearcoat_normal_fragment_begin>", GRAB_NORMAL(kind));
       }
     };
-    material.customProgramCacheKey = () => baseKey + "-pull" + (lit ? "-lit" + (kind === 0 ? 0 : kind === 3 ? 3 : 1) : "");
+    material.customProgramCacheKey = () => baseKey + "-pull" + (lit ? "-lit" + (face ? "face" : kind === 0 ? 0 : kind === 3 ? 3 : 1) : "");
     material.needsUpdate = true;
   }
 
@@ -657,7 +704,7 @@ export class GravityPull {
     this.uniforms.uPullOn.value = 0;
   }
 
-  /** Call after the animation of the frame, so a grabbed spot stays under the fingers */
+  /** Once a frame. Before or after the animation makes no difference. */
   update(dt: number) {
     this.grab.update(dt);
     const { uPullOn, uPullAt, uPullPath } = this.uniforms;
@@ -736,6 +783,7 @@ export class PullPointer {
   });
   private held: { id: number; x: number; y: number; right: THREE.Vector3; up: THREE.Vector3; grab: boolean } | null = null;
   private readonly off = new AbortController();
+  private readonly unhook: () => void;
 
   constructor(
     private readonly pull: GravityPull,
@@ -745,6 +793,22 @@ export class PullPointer {
     private readonly controls: OrbitControls | null,
     private readonly avatar: () => THREE.Object3D | null
   ) {
+    const { onBeforeRender, onAfterRender } = scene;
+    const before: typeof onBeforeRender = (...a) => {
+      onBeforeRender.apply(scene, a);
+      pull.grab.begin();
+    };
+    const after: typeof onAfterRender = (...a) => {
+      pull.grab.end();
+      onAfterRender.apply(scene, a);
+    };
+    scene.onBeforeRender = before;
+    scene.onAfterRender = after;
+    this.unhook = () => {
+      pull.grab.end();
+      if (scene.onBeforeRender === before) scene.onBeforeRender = onBeforeRender;
+      if (scene.onAfterRender === after) scene.onAfterRender = onAfterRender;
+    };
     const el = renderer.domElement;
     const signal = this.off.signal;
     // Before OrbitControls sees it
@@ -752,9 +816,9 @@ export class PullPointer {
       // A finger always turns the camera: the avatar fills a phone, and there is little beside it to drag
       if (e.pointerType === "touch" || e.button !== 0 || this.held) return;
       const box = el.getBoundingClientRect();
-      pull.grab.body.apply(0, false); // as she is seen right now
       const hit = this.pick((e.clientX - box.left) / box.width, (e.clientY - box.top) / box.height);
-      if (!hit) return pull.grab.body.restore();
+      if (!hit) return;
+      pull.grab.body.apply(0, false); // as she is seen right now
       // One pixel of the pointer, in metres at that distance
       const size = (2 * hit.depth * Math.tan(THREE.MathUtils.degToRad(camera.fov / 2))) / camera.zoom / box.height;
       const m = camera.matrixWorld;
@@ -870,6 +934,7 @@ export class PullPointer {
   dispose() {
     this.off.abort();
     this.letGo();
+    this.unhook();
     this.target.dispose();
     this.picker.dispose();
   }
