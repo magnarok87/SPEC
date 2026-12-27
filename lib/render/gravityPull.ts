@@ -2,7 +2,7 @@ import * as THREE from "three";
 import type { OrbitControls } from "three/addons/controls/OrbitControls.js";
 
 /**
- * Mouse mode "Model": press on the avatar and drag, and the skin or cloth under the pointer comes along.
+ * Press on the avatar with the mouse and drag, and the skin or cloth under the pointer comes along.
  *
  * With Shift a small spot is taken, without it a wider one. Skin tightens, bunches up and slides back. Cloth gathers in
  * folds and swings back. What cannot be taken hold of sways the whole figure like jelly instead.
@@ -572,8 +572,6 @@ if ( uPullOn > 0.0 ) {
 `;
 
 export class GravityPull {
-  /** Mouse mode "Model" */
-  active = false;
   /** Where the drag wants the figure, or null when let go */
   private goal: THREE.Vector3 | null = null;
   private readonly now = new THREE.Vector3();
@@ -751,7 +749,8 @@ export class PullPointer {
     const signal = this.off.signal;
     // Before OrbitControls sees it
     el.addEventListener("pointerdown", (e) => {
-      if (!pull.active || e.button !== 0 || this.held) return;
+      // A finger always turns the camera: the avatar fills a phone, and there is little beside it to drag
+      if (e.pointerType === "touch" || e.button !== 0 || this.held) return;
       const box = el.getBoundingClientRect();
       pull.grab.body.apply(0, false); // as she is seen right now
       const hit = this.pick((e.clientX - box.left) / box.width, (e.clientY - box.top) / box.height);
