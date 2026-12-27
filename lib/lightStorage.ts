@@ -25,7 +25,17 @@ export type LightConfig = {
 
 export type LightConfigs = Record<string, LightConfig>; // key: lightId
 
-const STORAGE_KEY = "spec_light_configs";
+/** What a visitor sees with the wireframe off, until they change it */
+export const DEFAULT_LIGHT_CONFIGS: LightConfigs = {
+  KeyLight: { baseIntensity: 60, modSource: "Manual" },
+  Fill: { baseIntensity: 50, modSource: "Manual" },
+  Rim: { baseIntensity: 50, modSource: "Manual" },
+  Top: { baseIntensity: 50, modSource: "Manual" },
+  Ambient: { baseIntensity: 10, modSource: "Manual" },
+};
+
+/** v2: new defaults, so levels saved under the old key do not count */
+const STORAGE_KEY = "spec_light_configs:v2";
 
 const DEFAULT_CONFIG: LightConfig = {
   baseIntensity: 50,

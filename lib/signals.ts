@@ -1,5 +1,5 @@
 import type { AudioFeatures } from "../components/AudioController";
-import type { ParameterId } from "./parameterStorage";
+import type { ParameterId, SignalId } from "./parameterStorage";
 
 export type FeatureKey = keyof AudioFeatures;
 
@@ -16,8 +16,13 @@ export const PARAMETER_IDS: ParameterId[] = [
   "Brightness",
 ];
 
+/** The sources listed while the input is sound */
+export const AUDIO_SIGNAL_IDS: SignalId[] = ["INTENSITY", "MOOD", ...PARAMETER_IDS];
+
 /** Routing and the renderer still speak FeatureKey; this maps each parameter to its key. */
-export const PARAMETER_TO_FEATURE_KEY: Record<ParameterId, FeatureKey> = {
+export const PARAMETER_TO_FEATURE_KEY: Record<SignalId, FeatureKey> = {
+  INTENSITY: "intensity",
+  MOOD: "mood",
   Energy: "rms",
   LOW: "low",
   MID: "mid",
@@ -30,7 +35,9 @@ export const PARAMETER_TO_FEATURE_KEY: Record<ParameterId, FeatureKey> = {
   Brightness: "centroid",
 };
 
-export const AUDIO_SIGNAL_LABELS: Record<ParameterId, string> = {
+export const AUDIO_SIGNAL_LABELS: Record<SignalId, string> = {
+  INTENSITY: "Intensity",
+  MOOD: "Mood",
   Energy: "Energy",
   LOW: "Low",
   MID: "Mid",

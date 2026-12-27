@@ -4,7 +4,7 @@ import React, { memo } from "react";
 import { Choice, Dropdown, SliderRow, Switch } from "../ui/controls";
 import type { AudioParameter, LightConfigs } from "../../lib/lightStorage";
 import { useLiveValue, type LiveValue } from "../../lib/liveValue";
-import { AUDIO_SIGNAL_LABELS, PARAMETER_IDS } from "../../lib/signals";
+import { AUDIO_SIGNAL_IDS, AUDIO_SIGNAL_LABELS } from "../../lib/signals";
 
 const LIGHTS: { id: string; label: string }[] = [
   { id: "KeyLight", label: "Key" },
@@ -16,9 +16,7 @@ const LIGHTS: { id: string; label: string }[] = [
 
 const SOURCES: { value: AudioParameter; label: string }[] = [
   { value: "Manual", label: "Manual" },
-  { value: "INTENSITY", label: "Intensity" },
-  { value: "MOOD", label: "Mood" },
-  ...PARAMETER_IDS.map((id) => ({ value: id as AudioParameter, label: AUDIO_SIGNAL_LABELS[id] })),
+  ...AUDIO_SIGNAL_IDS.map((id) => ({ value: id as AudioParameter, label: AUDIO_SIGNAL_LABELS[id] })),
 ];
 
 type UpdateLight = (id: string, updates: Partial<LightConfigs[string]>) => void;

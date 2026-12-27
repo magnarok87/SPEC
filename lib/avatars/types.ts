@@ -28,6 +28,8 @@ export type MorphUIControl = {
 };
 
 export type AvatarProfile = {
+  /** Garments worn (nodes named "OUTFIT-<name>"); the rest are left out. Not set = everything. */
+  outfit?: string[];
   id: string;
   label: string;
 

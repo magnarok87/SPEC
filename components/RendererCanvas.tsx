@@ -61,7 +61,6 @@ import {
 import { getCameraState, applyCameraState, type CameraState } from "../lib/cameraSync";
 import { RenderStatePublisher, RenderStateSubscriber } from "../lib/renderStateSync";
 import type { LightConfigs, AudioParameter } from "../lib/lightStorage";
-import type { OutfitOption } from "../lib/avatars/outfitTypes";
 
 // Inertial wiggle system (no external library needed)
 
@@ -80,6 +79,8 @@ const FEATURE_KEYS: FeatureKey[] = [
   "onsetHigh",
   "zcr",
   "envelope",
+  "intensity",
+  "mood",
 ];
 
 // Map FeatureKey to ParameterId (for ART mode lookup)
@@ -94,6 +95,8 @@ const FEATURE_KEY_TO_PARAMETER_ID: Partial<Record<FeatureKey, string>> = {
   zcr: "Noise",
   flux: "Motion",
   centroid: "Brightness",
+  intensity: "INTENSITY",
+  mood: "MOOD",
 };
 
 
@@ -157,9 +160,7 @@ type RendererCanvasProps = {
   lightConfigs?: LightConfigs;
   computedParametersRef?: { readonly current: Record<string, number> }; // Computed UI parameters (Energy, LOW, MID, INTENSITY, MOOD...) for lighting modulation
 
-  // Outfit toggles (editor UI)
-  outfitVisibility?: Record<string, boolean>;
-  onOutfitOptions?: (avatarId: string, options: OutfitOption[], emptyReason?: string) => void;
+
 
   // Wiggle strength (0-100%, replaces enableJiggle toggle)
   wigglePct?: number; // Default: 50 (median)
@@ -200,306 +201,15 @@ function lerp(a: number, b: number, t: number) {
 
 type BoneSnapshot = { pos: THREE.Vector3; quat: THREE.Quaternion; scale: THREE.Vector3 };
 
-// -----------------------------------------------------------------------------
-// Outfit discovery (scene scan)
-// -----------------------------------------------------------------------------
-
-const OUTFIT_GROUP_KEYWORDS = [
-  "outfit",
-  "clothes",
-  "cloth",
-  "clothing",
-  "hair",
-  "accessories",
-  "accessory",
-  "wardrobe",
-] as const;
-
-const OUTFIT_ITEM_KEYWORDS = [
-  "outfit",
-  "cloth",
-  "clothes",
-  "clothing",
-  "shirt",
-  "pants",
-  "jacket",
-  "dress",
-  "skirt",
-  "shoe",
-  "shoes",
-  "hat",
-  "cap",
-  "hood",
-  "hair",
-  "accessory",
-  "glasses",
-  "bag",
-] as const;
-
-const OUTFIT_EXCLUDE_KEYWORDS = [
-  // rigging / skeleton
-  "armature",
-  "skeleton",
-  "rig",
-  "bone",
-  "mixamorig",
-  "hips",
-  "pelvis",
-  "spine",
-  "neck",
-  "head",
-  "ik",
-  "ctrl",
-  "control",
-  // non-render
-  "camera",
-  "light",
-  "helper",
-] as const;
-
-const outfitGroupRe = new RegExp(OUTFIT_GROUP_KEYWORDS.join("|"), "i");
-const outfitItemRe = new RegExp(OUTFIT_ITEM_KEYWORDS.join("|"), "i");
-const outfitExcludeRe = new RegExp(OUTFIT_EXCLUDE_KEYWORDS.join("|"), "i");
-
-const GENERIC_NAME_RE =
-  /^(mesh|skinnedmesh|object|group|model|node|scene|root|armature|rig|body|character|avatar|untitled|default|cube|sphere)$/i;
-
-const DEBUG_OUTFIT_DISCOVERY = process.env.NEXT_PUBLIC_DEBUG_OUTFITS === "1";
 const DEBUG_LOAD_DETERMINISM = typeof window !== "undefined" && localStorage.getItem("spec:debugLoad") === "1";
 
-type OutfitSceneSummary = {
-  meshCount: number;
-  skinnedMeshCount: number;
-  groupCount: number;
-  boneCount: number;
-  visibleMeshCount: number;
-  visibleSkinnedMeshCount: number;
-  nameSamples: string[];
-  dotNameCount: number;
-  dotNameSamples: string[];
-  tree: string;
-};
-
-let lastGirl3OutfitDebug: { summary: OutfitSceneSummary; options: OutfitOption[] } | null = null;
-
-function cleanDisplayName(raw: string) {
-  const s = String(raw || "")
-    .replace(/[_\-\.]+/g, " ")
-    .replace(/\s+/g, " ")
-    .trim();
-  return s || "Unnamed";
-}
-
-function stableSegmentName(obj: THREE.Object3D) {
-  const nm = (obj.name || "").trim();
-  if (nm) return nm;
-  const parent = obj.parent;
-  const idx = parent ? parent.children.indexOf(obj) : 0;
-  return `${obj.type}_${Math.max(0, idx)}`;
-}
-
-function stablePathId(root: THREE.Object3D, obj: THREE.Object3D) {
-  const parts: string[] = [];
-  let cur: THREE.Object3D | null = obj;
-  while (cur && cur !== root) {
-    parts.push(stableSegmentName(cur));
-    cur = cur.parent;
-  }
-  return parts.reverse().join("/");
-}
-
-function getMaterialNames(obj: THREE.Object3D): string[] {
-  const anyObj = obj as any;
-  if (!anyObj.isMesh && !anyObj.isSkinnedMesh) return [];
-  const mesh = obj as THREE.Mesh;
-  const matAny = (mesh as any).material;
-  const mats = Array.isArray(matAny) ? matAny : matAny ? [matAny] : [];
-  const names = mats.map((m: any) => String(m?.name || "")).filter((s: string) => s.trim().length > 0);
-  return Array.from(new Set(names));
-}
-
-function findFirstMaterialName(root: THREE.Object3D): string | null {
-  let found: string | null = null;
-  root.traverse((o) => {
-    if (found) return;
-    const names = getMaterialNames(o);
-    if (names.length) found = names[0];
-  });
-  return found;
-}
-
-function isExcludedByName(name: string) {
-  const n = String(name || "").trim().toLowerCase();
-  return !!n && outfitExcludeRe.test(n);
-}
-
-function isRenderableMesh(obj: THREE.Object3D) {
-  const anyObj = obj as any;
-  return !!anyObj.isMesh || !!anyObj.isSkinnedMesh;
-}
-
-function hasRenderableDescendant(root: THREE.Object3D) {
-  let ok = false;
-  root.traverse((o) => {
-    if (ok) return;
-    if ((o as any).isMesh || (o as any).isSkinnedMesh) ok = true;
-  });
-  return ok;
-}
-
-function summarizeAvatarScene(root: THREE.Object3D): OutfitSceneSummary {
-  let meshCount = 0;
-  let skinnedMeshCount = 0;
-  let groupCount = 0;
-  let boneCount = 0;
-  let visibleMeshCount = 0;
-  let visibleSkinnedMeshCount = 0;
-
-  const names: string[] = [];
-  const dotNames: string[] = [];
-  const lines: string[] = [];
-  const MAX_NAMES = 30;
-  const MAX_LINES = 220;
-  const MAX_DEPTH = 5;
-
-  const walk = (obj: THREE.Object3D, depth: number) => {
-    if (lines.length >= MAX_LINES) return;
-
-    const anyObj = obj as any;
-    const type = obj.type || obj.constructor?.name || "Object3D";
-    const nm = (obj.name || "").trim();
-    const udName = String((obj as any)?.userData?.name || "").trim();
-    const rawName = nm || udName;
-    if (nm && names.length < MAX_NAMES && !names.includes(nm)) names.push(nm);
-    if (rawName.startsWith(".") && dotNames.length < MAX_NAMES && !dotNames.includes(rawName)) dotNames.push(rawName);
-
-    if (anyObj.isBone) boneCount++;
-    if (anyObj.isSkinnedMesh) {
-      skinnedMeshCount++;
-      if (obj.visible) visibleSkinnedMeshCount++;
-    } else if (anyObj.isMesh) {
-      meshCount++;
-      if (obj.visible) visibleMeshCount++;
-    }
-    if (type === "Group" || anyObj.isGroup) groupCount++;
-
-    const indent = "  ".repeat(Math.max(0, Math.min(depth, MAX_DEPTH)));
-    let extra = "";
-    if (anyObj.isMesh || anyObj.isSkinnedMesh) {
-      const mesh = obj as THREE.Mesh;
-      const geomName = String((mesh.geometry as any)?.name || "");
-      const mats = getMaterialNames(obj);
-      extra = ` | geom=${geomName || "(unnamed)"} | mat=${mats.length ? mats.join(", ") : "(unnamed)"}`;
-    }
-
-    lines.push(`${indent}- ${nm || "(no-name)"} | ${type} | visible=${obj.visible}${extra}`);
-
-    if (depth >= MAX_DEPTH) return;
-    for (const child of obj.children) walk(child, depth + 1);
-  };
-
-  walk(root, 0);
-
-  return {
-    meshCount,
-    skinnedMeshCount,
-    groupCount,
-    boneCount,
-    visibleMeshCount,
-    visibleSkinnedMeshCount,
-    nameSamples: names,
-    dotNameCount: dotNames.length,
-    dotNameSamples: dotNames,
-    tree: lines.join("\n"),
-  };
-}
-
-function makeDisplayName(obj: THREE.Object3D, root: THREE.Object3D) {
-  const nm = String(obj.name || "").trim();
-  const looksGeneric = !nm || GENERIC_NAME_RE.test(nm);
-  if (!looksGeneric) return cleanDisplayName(nm);
-
-  const mat = isRenderableMesh(obj) ? getMaterialNames(obj)[0] : findFirstMaterialName(obj);
-  if (mat && !GENERIC_NAME_RE.test(mat)) return cleanDisplayName(mat);
-
-  const baseId = stablePathId(root, obj);
-  return cleanDisplayName(baseId.split("/").slice(-1)[0] || "Outfit");
-}
-
-function collapseTopMost(root: THREE.Object3D, objs: THREE.Object3D[]) {
-  const set = new Set(objs);
-  const out: THREE.Object3D[] = [];
-  for (const obj of objs) {
-    let p = obj.parent;
-    let hasAncestor = false;
-    while (p) {
-      if (set.has(p)) {
-        hasAncestor = true;
-        break;
-      }
-      if (p === root) break;
-      p = p.parent;
-    }
-    if (!hasAncestor) out.push(obj);
-  }
-  return out;
-}
-
-function extractOutfitOptions(root: THREE.Object3D): {
-  options: OutfitOption[];
-  idToObject: Map<string, THREE.Object3D>;
-  emptyReason: string;
-  debugSummary: OutfitSceneSummary;
-} {
-  // Always compute a compact summary (used for debug when empty)
-  const debugSummary = summarizeAvatarScene(root);
-
-  // STRICT RULE: ONLY include nodes whose name starts with "OUTFIT-"
-  // Everything else is ignored (even if it's a mesh/skinnedmesh).
-  const dotCandidates: THREE.Object3D[] = [];
-
+/** Takes the garments the avatar does not wear out of the scene, so they cost nothing to draw or animate. */
+function removeUnwornOutfits(root: THREE.Object3D, worn: string[]) {
+  const unworn: THREE.Object3D[] = [];
   root.traverse((obj) => {
-    if (obj === root) return;
-    const anyObj = obj as any;
-    if (anyObj.isBone) return;
-    if (obj instanceof THREE.Light) return;
-    if (obj instanceof THREE.Camera) return;
-
-    const rawName = String(obj.name || (obj as any)?.userData?.name || "").trim();
-    if (!rawName.startsWith("OUTFIT-")) return;
-
-    // For groups, only include if they actually contain renderable geometry
-    if (!isRenderableMesh(obj) && !hasRenderableDescendant(obj)) return;
-
-    dotCandidates.push(obj);
+    if (obj.name.startsWith("OUTFIT-") && !worn.includes(obj.name.slice("OUTFIT-".length))) unworn.push(obj);
   });
-
-  const candidates = collapseTopMost(root, dotCandidates);
-
-  const idToObject = new Map<string, THREE.Object3D>();
-  const options: OutfitOption[] = [];
-
-  for (const obj of candidates) {
-    const baseId = stablePathId(root, obj);
-    let id = baseId;
-    let suffix = 2;
-    while (idToObject.has(id)) id = `${baseId}#${suffix++}`;
-
-    const rawName = String(obj.name || (obj as any)?.userData?.name || "").trim();
-    const displayName = rawName
-      .slice("OUTFIT-".length)
-      .replace(/[_-]+/g, " ")
-      .trim();
-    idToObject.set(id, obj);
-    options.push({ id, displayName, defaultEnabled: obj.visible !== false });
-  }
-
-  options.sort((a, b) => a.displayName.localeCompare(b.displayName));
-
-  let emptyReason = "";
-  if (options.length === 0) emptyReason = "No outfit items defined for this avatar.";
-
-  return { options, idToObject, emptyReason, debugSummary };
+  for (const obj of unworn) obj.removeFromParent();
 }
 
 // -----------------------------------------------------------------------------
@@ -672,8 +382,6 @@ export default function RendererCanvas({
 
   lightConfigs = {},
   computedParametersRef: computedParametersRefFromParent,
-  outfitVisibility,
-  onOutfitOptions,
   wigglePct = 50, // Default: 50% (median)
   onRendererReady,
   onAfterRender,
@@ -743,9 +451,6 @@ export default function RendererCanvas({
   const onAvatarLoadCompleteRef = useRef<(() => void) | undefined>(onAvatarLoadComplete);
   onAvatarLoadCompleteRef.current = onAvatarLoadComplete;
 
-  const onOutfitOptionsRef = useRef<RendererCanvasProps["onOutfitOptions"]>(onOutfitOptions);
-  onOutfitOptionsRef.current = onOutfitOptions;
-
   const onAfterRenderRef = useRef<RendererCanvasProps["onAfterRender"]>(onAfterRender);
   onAfterRenderRef.current = onAfterRender;
 
@@ -753,11 +458,6 @@ export default function RendererCanvas({
   forceContinuousRenderRef.current = forceContinuousRender;
 
   const currentProfileRef = useRef<AvatarProfile | null>(null);
-
-  const outfitVisibilityRef = useRef<Record<string, boolean>>({});
-  outfitVisibilityRef.current = outfitVisibility ?? {};
-
-  const outfitNodeMapRef = useRef<Map<string, THREE.Object3D>>(new Map());
 
   // Audio features: parent-owned ref, read directly in the render loop
   const internalFeatRef = useRef<AudioFeatures>({
@@ -932,27 +632,6 @@ export default function RendererCanvas({
 
   // NOTE: applyTargetsRef removed - now using applyBoneLRef and applyBoneRRef directly
   
-  // Ensure outfit options are always loaded, even if callback was missed
-  // This effect re-calls onOutfitOptions whenever selectedAvatarId changes and we have outfit data
-  useEffect(() => {
-    // Check if we have stored outfit data from a previous load
-    const lastOutfitData = (window as any).__lastOutfitData;
-    if (lastOutfitData && onOutfitOptions && selectedAvatarId) {
-      // Re-call onOutfitOptions to ensure UI always has outfit data
-      // This handles cases where the callback was missed or model was already loaded
-      const currentAvatarId = selectedAvatarId || lastOutfitData.avatarId;
-      if (currentAvatarId === lastOutfitData.avatarId) {
-        // Use a small delay to ensure callback is registered
-        const timeoutId = setTimeout(() => {
-          if (onOutfitOptions) {
-            onOutfitOptions(currentAvatarId, lastOutfitData.options, lastOutfitData.emptyReason);
-          }
-        }, 100);
-        return () => clearTimeout(timeoutId);
-      }
-    }
-  }, [selectedAvatarId, onOutfitOptions]);
-
   // Wireframe toggle: set fade target + start time (animate loop drives opacity)
   useEffect(() => {
     wireframeTargetRef.current = wireframeEnabled ? 0.8 : 0;
@@ -1709,9 +1388,6 @@ export default function RendererCanvas({
           }
           gltfRoot = null;
 
-          // Reset outfit map for new model
-          outfitNodeMapRef.current = new Map();
-
           morphSlots.clear();
           morphSmooth.clear();
           resolvedKeyCache.clear();
@@ -1720,6 +1396,8 @@ export default function RendererCanvas({
           activeAction = null;
 
           gltfRoot = gltf.scene;
+          const worn = currentProfileRef.current?.outfit;
+          if (worn) removeUnwornOutfits(gltfRoot, worn);
           characterGroup.add(gltfRoot);
           gltfRootForBoneLookupRef.current = gltfRoot;
           if (DEBUG_LOAD_DETERMINISM) console.log("[Load] model loaded, added to scene, loadId:", thisLoadId);
@@ -1740,50 +1418,6 @@ export default function RendererCanvas({
             }
             if (mats.length > 0) emissiveMeshesCache.push({ mesh, mats });
           });
-
-          // Debug: inspect where dot-prefixed names actually land after GLB import
-          // (node.name vs node.userData.name vs parent.name)
-          if (DEBUG_OUTFIT_DISCOVERY) {
-            const first: Array<{
-              name: string;
-              type: string;
-              userDataName: string;
-              parentName: string;
-            }> = [];
-            const dotHits: Array<{
-              which: string[];
-              name: string;
-              type: string;
-              userDataName: string;
-              parentName: string;
-            }> = [];
-            let i = 0;
-            gltfRoot.traverse((node) => {
-              if (i >= 50) return;
-              const nm = String(node.name || "").trim();
-              const udName = String((node as any)?.userData?.name || "").trim();
-              const parentName = String(node.parent?.name || "").trim();
-              const type = String(node.type || node.constructor?.name || "Object3D");
-
-              first.push({ name: nm, type, userDataName: udName, parentName });
-
-              const which: string[] = [];
-              if (nm.startsWith(".")) which.push("node.name");
-              if (udName.startsWith(".")) which.push("node.userData.name");
-              if (parentName.startsWith(".")) which.push("node.parent.name");
-              if (which.length) {
-                dotHits.push({ which, name: nm, type, userDataName: udName, parentName });
-              }
-              i++;
-            });
-
-            if (DEV_LOGS) {
-              console.groupCollapsed(`[OutfitDebug] ${resolvedAvatarId} first50 + dot-hits`);
-              console.log("[OutfitDebug] first50:", first);
-              console.log("[OutfitDebug] dot-hits:", dotHits);
-              console.groupEnd();
-            }
-          }
 
           // collect morph targets (multi-mesh)
           // Also ensure materials have no emissive properties (no self-emission)
@@ -1924,91 +1558,6 @@ export default function RendererCanvas({
 
           eyeGlowTarget = { slot: getEyePupilMorphSlot(gltfRoot), mat: getEyeRMaterial(gltfRoot) };
 
-          // Discover outfit options from the loaded avatar
-          try {
-            const res = extractOutfitOptions(gltfRoot);
-            outfitNodeMapRef.current = res.idToObject;
-            if (DEBUG_LOAD_DETERMINISM) console.log("[Load] outfit nodes count:", res.idToObject.size, "options:", res.options.length);
-            // Always call onOutfitOptions when outfits are discovered
-            // This ensures outfits are always loaded in all states (REST, ANIM, etc.)
-            // Store outfit data for potential re-call if callback was missed
-            const outfitData = {
-              avatarId: resolvedAvatarId,
-              options: res.options,
-              emptyReason: res.emptyReason || undefined
-            };
-            (window as any).__lastOutfitData = outfitData;
-            
-            // Call callback immediately
-            if (onOutfitOptionsRef.current) {
-              onOutfitOptionsRef.current(outfitData.avatarId, outfitData.options, outfitData.emptyReason);
-            }
-
-            const shouldLog = DEBUG_OUTFIT_DISCOVERY || resolvedAvatarId === "girl3" || res.options.length === 0;
-            if (shouldLog) {
-              const s = res.debugSummary;
-              const visibleTotal = s.visibleMeshCount + s.visibleSkinnedMeshCount;
-              console.groupCollapsed(
-                `[Outfit] ${resolvedAvatarId} options=${res.options.length} (visibleMeshes=${visibleTotal})`
-              );
-              if (res.options.length === 0) {
-                console.warn("[Outfit] EMPTY:", res.emptyReason);
-              }
-              console.log("[Outfit] counts:", {
-                Mesh: s.meshCount,
-                SkinnedMesh: s.skinnedMeshCount,
-                Group: s.groupCount,
-                Bone: s.boneCount,
-                visibleMesh: s.visibleMeshCount,
-                visibleSkinnedMesh: s.visibleSkinnedMeshCount,
-              });
-              console.log("[Outfit] name samples (first ~30):", s.nameSamples);
-              console.log("[Outfit] scene tree (compact):\n" + s.tree);
-              console.log("[Outfit] candidates:", res.options.map((o) => ({ id: o.id, name: o.displayName, on: o.defaultEnabled })));
-              console.groupEnd();
-            }
-
-            // Cache Girl 3 for comparison
-            if (resolvedAvatarId === "girl3") {
-              lastGirl3OutfitDebug = { summary: res.debugSummary, options: res.options };
-            } else if (res.options.length === 0 && lastGirl3OutfitDebug) {
-              const a = res.debugSummary;
-              const b = lastGirl3OutfitDebug.summary;
-              console.groupCollapsed(`[Outfit] compare vs girl3 (${resolvedAvatarId} → empty)`);
-              console.log("[Outfit] this:", {
-                Mesh: a.meshCount,
-                SkinnedMesh: a.skinnedMeshCount,
-                Group: a.groupCount,
-                Bone: a.boneCount,
-                visibleMesh: a.visibleMeshCount,
-                visibleSkinnedMesh: a.visibleSkinnedMeshCount,
-              });
-              console.log("[Outfit] girl3:", {
-                Mesh: b.meshCount,
-                SkinnedMesh: b.skinnedMeshCount,
-                Group: b.groupCount,
-                Bone: b.boneCount,
-                visibleMesh: b.visibleMeshCount,
-                visibleSkinnedMesh: b.visibleSkinnedMeshCount,
-              });
-              console.log("[Outfit] girl3 candidates:", lastGirl3OutfitDebug.options.map((o) => o.displayName));
-              console.groupEnd();
-            }
-          } catch (e) {
-            console.warn("[RendererCanvas] Outfit scan failed:", e);
-            outfitNodeMapRef.current = new Map();
-            // Always call onOutfitOptions even on error, so UI knows to stop showing "Loading..."
-            onOutfitOptionsRef.current?.(resolvedAvatarId, [], "Outfit scan error (see console).");
-          }
-          
-          // Ensure outfit options callback is always called, even if extractOutfitOptions somehow didn't
-          // This is a safety net to ensure UI always gets updated
-          if (!onOutfitOptionsRef.current) {
-            if (DEV_LOGS) {
-              console.warn("[RendererCanvas] onOutfitOptions callback not available when outfit scan completed");
-            }
-          }
-
           const keys = Array.from(morphSlots.keys()).sort();
           onMorphKeysRef.current?.(keys);
 
@@ -2019,7 +1568,7 @@ export default function RendererCanvas({
           gltfRoot.position.z = targetHeight * 0.015;
 
           // Drop control-rig nodes that affect nothing visible, and their animation tracks.
-          // Must run after outfit discovery (ids use sibling positions) and before the rest snapshot.
+          // Must run before the rest snapshot.
           const pruned = pruneUnusedRig(gltfRoot, gltf.animations ?? [], [
             ...WIGGLE_BREAST_BONES,
             WIGGLE_BREAST_PARENT,
@@ -2031,7 +1580,7 @@ export default function RendererCanvas({
           initialRestSnap = snapshotBones(gltfRoot);
           frozenRestSnap = null;
           lastFreezeToken = restFreezeRef.current;
-          if (DEBUG_LOAD_DETERMINISM) console.log("[Load] init done (morphs, rest snap, outfit map ready)");
+          if (DEBUG_LOAD_DETERMINISM) console.log("[Load] init done (morphs, rest snap ready)");
 
           // Mixer is already null from cleanup above, but ensure it's null
           if (mixer) {
@@ -3083,16 +2632,6 @@ export default function RendererCanvas({
           if (LIGHTING_DEBUG_ENABLED && Math.random() < 0.01) {
             // Log ~1% of frames to avoid spam
             logLightingDebug();
-          }
-
-          // Apply outfit visibility toggles (instant)
-          // Only affects object.visible (no materials/colors/lighting changes).
-          if (gltfRoot && outfitNodeMapRef.current.size > 0) {
-            const vis = outfitVisibilityRef.current;
-            for (const [id, obj] of outfitNodeMapRef.current.entries()) {
-              const desired = vis[id];
-              if (typeof desired === "boolean") obj.visible = desired;
-            }
           }
 
           // DEBUG: Log render calls (throttled to every ~120 frames ≈ 2 seconds at 60fps)

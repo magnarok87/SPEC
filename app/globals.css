@@ -20,13 +20,12 @@
   --left: 292px;
   --right: 236px;
 
-  /* Read by the spectrum canvas and the meters */
+  /* Read by the spectrum canvas */
   --wf-bg: transparent;
   --wf-border: transparent;
   --wf-line-color: rgba(236, 236, 234, 0.88);
   --wf-grid-color: rgba(236, 236, 234, 0.06);
   --ui-muted: rgba(236, 236, 234, 0.45);
-  --vu-label-color: rgba(236, 236, 234, 0.6);
 }
 
 * {
@@ -147,25 +146,6 @@ button:disabled {
   width: min(460px, calc(100vw - var(--left) - var(--right) - var(--edge) * 4));
   transform: translateX(-50%);
   padding: 0 var(--pad) var(--pad);
-}
-
-.meters {
-  position: absolute;
-  top: var(--edge);
-  left: 50%;
-  transform: translateX(-50%);
-  display: flex;
-  gap: 20px;
-  pointer-events: none;
-}
-
-.meterText {
-  color: var(--muted);
-}
-
-.meterText span {
-  color: var(--text);
-  font-variant-numeric: tabular-nums;
 }
 
 .section {
@@ -644,8 +624,7 @@ html[data-debug] .rendererDebugOverlay {
   }
 
   .controlPanel > .cams,
-  .canvasOnly,
-  .meters {
+  .canvasOnly {
     display: none;
   }
 

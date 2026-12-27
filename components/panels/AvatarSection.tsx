@@ -1,18 +1,10 @@
 "use client";
 
 import React, { memo } from "react";
-import { Choice, Dropdown, SliderRow } from "../ui/controls";
-import type { OutfitOption } from "../../lib/avatars/outfitTypes";
+import { SliderRow } from "../ui/controls";
 import type { MorphUIControl } from "../../lib/avatars/types";
 
 type Props = {
-  outfits: OutfitOption[];
-  outfitVisibility: Record<string, boolean>;
-  outfitLoading: boolean;
-  onToggleOutfit: (id: string) => void;
-  onAllOutfits: () => void;
-  onNoOutfits: () => void;
-
   morphs: MorphUIControl[];
   morphValues: Record<string, number>;
   onMorph: (key: string, value: number) => void;
@@ -25,46 +17,10 @@ type Props = {
   onRotation: (value: number) => void;
 };
 
-function describeOutfits(outfits: OutfitOption[], visible: Record<string, boolean>, loading: boolean): string {
-  if (!outfits.length) return loading ? "Loading…" : "None available";
-  const on = outfits.filter((o) => visible[o.id]);
-  if (on.length === outfits.length) return "All on";
-  if (on.length === 0) return "None";
-  return on.length === 1 ? on[0].displayName : `${on.length} of ${outfits.length}`;
-}
-
 function AvatarSection(p: Props) {
   return (
     <section className="section" data-section="avatar">
       <h2>Avatar</h2>
-      <div className="row">
-        <span className="rowLabel">Outfit</span>
-        <Dropdown label="Outfit" text={describeOutfits(p.outfits, p.outfitVisibility, p.outfitLoading)} empty={!p.outfits.length}>
-          {(close) => (
-            <>
-              <div className="choices">
-                {p.outfits.map((o) => (
-                  <Choice key={o.id} selected={!!p.outfitVisibility[o.id]} onClick={() => p.onToggleOutfit(o.id)}>
-                    {o.displayName}
-                  </Choice>
-                ))}
-              </div>
-              <div className="popoverFoot">
-                <button type="button" onClick={p.onAllOutfits}>
-                  All
-                </button>
-                <button type="button" onClick={p.onNoOutfits}>
-                  None
-                </button>
-                <button type="button" onClick={close}>
-                  Done
-                </button>
-              </div>
-            </>
-          )}
-        </Dropdown>
-      </div>
-
       <div className="rowGroup">
         {p.morphs.map((m) => {
           const value = p.morphValues[m.key] ?? m.default ?? 0;

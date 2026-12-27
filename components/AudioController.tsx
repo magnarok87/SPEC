@@ -23,6 +23,9 @@ export type AudioFeatures = {
   onsetHigh: number;
   zcr: number;
   envelope: number;
+  /** Overall energy and tone of the music. Added by the page, from the lighting analysis. */
+  intensity?: number;
+  mood?: number;
 };
 
 /**

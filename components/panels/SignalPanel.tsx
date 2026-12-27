@@ -5,12 +5,12 @@ import Popover from "../ui/Popover";
 import { Choice, Dropdown, Switch } from "../ui/controls";
 import type { AudioFeatures } from "../AudioController";
 import type { LiveValue } from "../../lib/liveValue";
-import type { ParameterId } from "../../lib/parameterStorage";
+import type { SignalId } from "../../lib/parameterStorage";
 import { groupMorphs, morphFullName } from "../../lib/morphLabels";
 import {
+  AUDIO_SIGNAL_IDS,
   AUDIO_SIGNAL_LABELS,
   LOOP_KEY,
-  PARAMETER_IDS,
   PARAMETER_TO_FEATURE_KEY,
   RANDOM_KEY,
   WORLD_SIGNALS,
@@ -66,15 +66,15 @@ const SignalRow = memo(function SignalRow({
   onClearTargets,
   onToggleMode,
 }: {
-  id: ParameterId;
+  id: SignalId;
   label: string;
   targets: string[];
   settings: SignalSettings | undefined;
   morphGroups: ReturnType<typeof groupMorphs>;
   live: LiveValue<AudioFeatures>;
-  onToggleTarget: (id: ParameterId, target: string) => void;
-  onClearTargets: (id: ParameterId) => void;
-  onToggleMode: (id: ParameterId, mode: SignalToggle) => void;
+  onToggleTarget: (id: SignalId, target: string) => void;
+  onClearTargets: (id: SignalId) => void;
+  onToggleMode: (id: SignalId, mode: SignalToggle) => void;
 }) {
   const random = targets.includes(RANDOM_KEY);
   const active = MODES.filter((m) => settings?.[m.key]);
@@ -154,17 +154,19 @@ const SignalRow = memo(function SignalRow({
 type Props = {
   world: boolean;
   routes: Partial<Record<FeatureKey, string[]>>;
-  settings: Partial<Record<ParameterId, SignalSettings>>;
+  settings: Partial<Record<SignalId, SignalSettings>>;
   morphKeys: string[];
   live: LiveValue<AudioFeatures>;
-  onToggleTarget: (id: ParameterId, target: string) => void;
-  onClearTargets: (id: ParameterId) => void;
-  onToggleMode: (id: ParameterId, mode: SignalToggle) => void;
+  onToggleTarget: (id: SignalId, target: string) => void;
+  onClearTargets: (id: SignalId) => void;
+  onToggleMode: (id: SignalId, mode: SignalToggle) => void;
 };
 
 function SignalPanel({ world, routes, settings, morphKeys, live, onToggleTarget, onClearTargets, onToggleMode }: Props) {
   const morphGroups = useMemo(() => groupMorphs(morphKeys), [morphKeys]);
-  const signals = world ? WORLD_SIGNALS : PARAMETER_IDS.map((id) => ({ id, label: AUDIO_SIGNAL_LABELS[id] }));
+  const signals: { id: SignalId; label: string }[] = world
+    ? WORLD_SIGNALS
+    : AUDIO_SIGNAL_IDS.map((id) => ({ id, label: AUDIO_SIGNAL_LABELS[id] }));
   return (
     <aside className="panel signalPanel" aria-label="Signal">
       <h2>Signal</h2>

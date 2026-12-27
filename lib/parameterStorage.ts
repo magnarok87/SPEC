@@ -14,6 +14,9 @@ export type ParameterId =
   | "Motion"
   | "Brightness";
 
+/** Everything that can be connected in the Signal panel. Uses the same ids as the light sources. */
+export type SignalId = ParameterId | "INTENSITY" | "MOOD";
+
 export interface ParameterSettings {
   sensitivity: number; // 0.0 to 1.0, default 0.5
   invert: boolean;
@@ -57,7 +60,7 @@ export function saveParameterSettings(settings: ParameterSettingsMap): void {
  * Get settings for a specific parameter, or return defaults
  */
 export function getParameterSettings(
-  paramId: ParameterId,
+  paramId: SignalId,
   defaults: ParameterSettings | null = null
 ): ParameterSettings {
   const saved = getSavedParameterSettings();

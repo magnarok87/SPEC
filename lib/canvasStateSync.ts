@@ -53,7 +53,6 @@ export type CanvasState = {
   lightingIntensity?: number;
   lightingMood?: number;
   wireframeEnabled?: boolean;
-  outfitVisibility: Record<string, boolean>;
   wigglePct?: number;
 };
 

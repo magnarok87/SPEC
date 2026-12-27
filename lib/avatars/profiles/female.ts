@@ -19,6 +19,8 @@ export const FEMALE_AVATAR_PROFILE: AvatarProfile = {
   },
 
   // Kun styrt av bruker – ikke i dropmeny for audiometer.
+  // Dress is on while the site is being worked on. Final outfit: Tapes and Underwear only.
+  outfit: ["Dress", "Tapes", "Underwear"],
   uiMorphs: [
     { key: "Chest", label: "Chest", default: 0, excludeFromAudioOptions: true },
     { key: "Butt", label: "Butt", default: 0, excludeFromAudioOptions: true },

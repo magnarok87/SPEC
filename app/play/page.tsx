@@ -7,9 +7,9 @@ import AudioController, { AudioFeatures, type InputSource, type LightingRawFeatu
 import { getDefaultAvatar, loadAvatarRegistry, type AvatarEntry } from "../../lib/avatars/avatarRegistry";
 import { getProfile } from "../../lib/avatars/profileRegistry";
 import { setStoredAvatarId } from "../../lib/avatars/avatarStorage";
-import type { OutfitOption } from "../../lib/avatars/outfitTypes";
 import {
   ParameterId,
+  SignalId,
   getParameterSettings,
   getSavedParameterSettings,
   saveParameterSettings,
@@ -17,9 +17,8 @@ import {
 } from "../../lib/parameterStorage";
 import { computeUiParameters } from "../../lib/audioTuning";
 import { initCanvasStateSync, openCanvasOnlyWindow } from "../../lib/canvasStateSync";
-import VuMeter from "../../components/VuMeter";
 import AvatarLoadingBar from "../../components/AvatarLoadingBar";
-import { getLightConfigs, setLightConfigs, type LightConfigs } from "../../lib/lightStorage";
+import { DEFAULT_LIGHT_CONFIGS, getLightConfigs, setLightConfigs, type LightConfigs } from "../../lib/lightStorage";
 import { computeAutoLighting } from "../../lib/lighting/lightingDirector";
 import { DataDrivers } from "../../lib/drivers/DataDrivers";
 import { createLiveValue } from "../../lib/liveValue";
@@ -29,7 +28,7 @@ import SignalPanel, { type SignalSettings, type SignalToggle } from "../../compo
 import AvatarSection from "../../components/panels/AvatarSection";
 import AnimationSection from "../../components/panels/AnimationSection";
 import LightingSection from "../../components/panels/LightingSection";
-import { LOOP_KEY, PARAMETER_IDS, PARAMETER_TO_FEATURE_KEY, RANDOM_KEY, REST_KEY, WORLD_SIGNALS, type FeatureKey } from "../../lib/signals";
+import { AUDIO_SIGNAL_IDS, LOOP_KEY, PARAMETER_IDS, PARAMETER_TO_FEATURE_KEY, RANDOM_KEY, REST_KEY, WORLD_SIGNALS, type FeatureKey } from "../../lib/signals";
 
 /** World Data: which feature each source drives, and whose settings apply to it */
 const WORLD_ROUTES = WORLD_SIGNALS.map(({ id, source }) => ({ id, source, featureKey: PARAMETER_TO_FEATURE_KEY[id] }));
@@ -66,6 +65,8 @@ const FEATURE_KEYS: FeatureKey[] = [
   "onsetHigh",
   "zcr",
   "envelope",
+  "intensity",
+  "mood",
 ];
 
 /** Epsilon for skipping redundant setState in onFeatures (reduces React churn) */
@@ -105,6 +106,8 @@ const ZERO_FEATURES: AudioFeatures = {
   onsetHigh: 0,
   zcr: 0,
   envelope: 0,
+  intensity: 0,
+  mood: 0,
 };
 
 function lerpFeatures(a: AudioFeatures, b: AudioFeatures, t: number): AudioFeatures {
@@ -118,8 +121,8 @@ function lerpFeatures(a: AudioFeatures, b: AudioFeatures, t: number): AudioFeatu
   return out;
 }
 
-/** v2: the default changed to on, so choices saved under the old key do not count */
-const WIREFRAME_KEY = "spec:wireframe:v2";
+/** Versioned together with the light levels: a stored "on" means the lights were already dimmed for it */
+const WIREFRAME_KEY = "spec:wireframe:v3";
 
 function CamButtons({ active, onPick }: { active: CamId; onPick: (cam: CamId) => void }) {
   return (
@@ -145,10 +148,10 @@ export default function PlayPage() {
   const [avatarFeaturesLive] = useState(() => createLiveValue<AudioFeatures>(ZERO_FEATURES));
   // Computed UI parameters + INTENSITY and MOOD (for lighting modulation)
   const [computedParametersLive] = useState(() => createLiveValue<Record<string, number>>({}));
-  // VU meter values (INTENSITY also drives HIG)
-  const [vuIntensityLive] = useState(() => createLiveValue(0));
-  const [vuMoodLive] = useState(() => createLiveValue(0));
-  const lastVuUpdateRef = useRef<number>(0);
+  // Latest INTENSITY and MOOD, before INV/HIG. INTENSITY also decides when HIG is open.
+  const intensityRef = useRef(0);
+  const moodRef = useRef(0);
+  const lastLightingAnalysisRef = useRef<number>(0);
   
   // Camera preset: cam1 | cam2 | cam3 (total, halvnær, nært forfra)
   const [activeCam, setActiveCam] = useState<CamId>("cam1");
@@ -262,15 +265,15 @@ export default function PlayPage() {
   
   // Parameter settings: sensitivity and invert per parameter (React state for UI)
   // Initialize with empty object to avoid hydration mismatch (load from localStorage in useEffect)
-  const [parameterSettings, setParameterSettings] = useState<Partial<Record<ParameterId, { sensitivity: number; invert: boolean; HIG: boolean; art: boolean }>>>({});
+  const [parameterSettings, setParameterSettings] = useState<Partial<Record<SignalId, { sensitivity: number; invert: boolean; HIG: boolean; art: boolean }>>>({});
 
   // Parameter settings ref for realtime audio loop (always has latest values)
-  const paramSettingsRef = useRef<Partial<Record<ParameterId, { sensitivity: number; invert: boolean; HIG: boolean; art: boolean }>>>({});
+  const paramSettingsRef = useRef<Partial<Record<SignalId, { sensitivity: number; invert: boolean; HIG: boolean; art: boolean }>>>({});
   
   // Initialize ref with default settings
   useEffect(() => {
-    const settings: Partial<Record<ParameterId, { sensitivity: number; invert: boolean; HIG: boolean; art: boolean }>> = {};
-    for (const paramId of PARAMETER_IDS) {
+    const settings: Partial<Record<SignalId, { sensitivity: number; invert: boolean; HIG: boolean; art: boolean }>> = {};
+    for (const paramId of AUDIO_SIGNAL_IDS) {
       const saved = getParameterSettings(paramId);
       settings[paramId] = {
         sensitivity: FIXED_SENSITIVITY,
@@ -300,16 +303,16 @@ export default function PlayPage() {
   const canvasOnlyWindowRef = useRef<Window | null>(null);
   const canvasStreamCapturePendingRef = useRef(false);
   const framesSentCountRef = useRef(0);
-  // HIG uses INTENSITY from computeAutoLighting (the same value as the VU meter)
-  const getCurrentIntensityForHIG = useCallback(() => clamp01(vuIntensityLive.current), [vuIntensityLive]);
+  // HIG uses INTENSITY from computeAutoLighting
+  const getCurrentIntensityForHIG = useCallback(() => clamp01(intensityRef.current), []);
 
   // Ref to store the freshly computed intensity for HIG (updated in audio loop before mapParametersToFeatures)
   const currentIntensityRef = useRef<number>(0);
 
   // Load parameter settings from localStorage on mount
   useEffect(() => {
-    const loaded: Partial<Record<ParameterId, { sensitivity: number; invert: boolean; HIG: boolean; art: boolean }>> = {};
-    for (const paramId of PARAMETER_IDS) {
+    const loaded: Partial<Record<SignalId, { sensitivity: number; invert: boolean; HIG: boolean; art: boolean }>> = {};
+    for (const paramId of AUDIO_SIGNAL_IDS) {
       const saved = getParameterSettings(paramId);
       loaded[paramId] = {
         sensitivity: FIXED_SENSITIVITY,
@@ -531,26 +534,18 @@ export default function PlayPage() {
   // Per-light configuration state
   // Always start with defaults to avoid SSR/client hydration mismatch
   // Load from localStorage in useEffect after mount
-  const defaultLightConfigs: LightConfigs = {
-    KeyLight: { baseIntensity: 50, modSource: "Manual" },
-    Fill: { baseIntensity: 50, modSource: "Manual" },
-    Rim: { baseIntensity: 50, modSource: "Manual" },
-    Top: { baseIntensity: 50, modSource: "Manual" },
-    Ambient: { baseIntensity: 50, modSource: "Manual" },
-  };
-  
-  const [lightConfigs, setLightConfigsState] = useState<LightConfigs>(defaultLightConfigs);
+  const [lightConfigs, setLightConfigsState] = useState<LightConfigs>(DEFAULT_LIGHT_CONFIGS);
   
   // Load from localStorage after mount (prevents hydration mismatch)
   useEffect(() => {
     const stored = getLightConfigs();
     if (Object.keys(stored).length > 0) {
       // Merge: stored values override defaults (deep merge per light)
-      const merged: LightConfigs = { ...defaultLightConfigs };
+      const merged: LightConfigs = { ...DEFAULT_LIGHT_CONFIGS };
       for (const [lightId, storedConfig] of Object.entries(stored)) {
-        if (storedConfig && typeof storedConfig === "object" && defaultLightConfigs[lightId]) {
+        if (storedConfig && typeof storedConfig === "object" && DEFAULT_LIGHT_CONFIGS[lightId]) {
           merged[lightId] = {
-            ...defaultLightConfigs[lightId],
+            ...DEFAULT_LIGHT_CONFIGS[lightId],
             ...storedConfig,
           };
         }
@@ -576,7 +571,7 @@ export default function PlayPage() {
   const prevWireframeRef = useRef<boolean | null>(null);
   const prevLightingRef = useRef<Partial<Record<(typeof LIGHT_IDS)[number], number>> | null>(null);
 
-  const WIREFRAME_PREV_LIGHTING_KEY = "spec:wireframePrevLighting";
+  const WIREFRAME_PREV_LIGHTING_KEY = "spec:wireframePrevLighting:v2";
   const WIREFRAME_FADE_DURATION_MS = 500;
 
   // Ref for current light values (avoids stale closure when retargeting mid-fade)
@@ -633,7 +628,7 @@ export default function PlayPage() {
     const current = lightConfigsRef.current;
     const from: Record<string, number> = {};
     for (const id of LIGHT_IDS) {
-      from[id] = Math.max(0, Math.min(100, current[id]?.baseIntensity ?? 50));
+      from[id] = Math.max(0, Math.min(100, current[id]?.baseIntensity ?? DEFAULT_LIGHT_CONFIGS[id].baseIntensity));
     }
 
     if (isOn && wasOn === false) {
@@ -665,14 +660,12 @@ export default function PlayPage() {
           }
         } catch {}
       }
-      if (snap) {
-        const to: Record<string, number> = {};
-        for (const id of LIGHT_IDS) {
-          to[id] = Math.max(0, Math.min(100, snap![id] ?? 50));
-        }
-        wireframeFadeRef.current = { from, to, startTime: now, duration: WIREFRAME_FADE_DURATION_MS };
-        runWireframeFade();
+      const to: Record<string, number> = {};
+      for (const id of LIGHT_IDS) {
+        to[id] = Math.max(0, Math.min(100, snap?.[id] ?? DEFAULT_LIGHT_CONFIGS[id].baseIntensity));
       }
+      wireframeFadeRef.current = { from, to, startTime: now, duration: WIREFRAME_FADE_DURATION_MS };
+      runWireframeFade();
     }
   }, [wireframeEnabled, runWireframeFade]);
 
@@ -718,6 +711,14 @@ export default function PlayPage() {
     }, WORLD_UPDATE_MS);
     return () => clearInterval(id);
   }, [isWorldData, avatarFeaturesLive]);
+
+  /** INTENSITY and MOOD with their own INV/HIG applied, like the other sources */
+  const shapeOverall = useCallback((id: "INTENSITY" | "MOOD") => {
+    const s = paramSettingsRef.current[id];
+    if (s?.HIG && intensityRef.current < 0.5) return 0;
+    const v = clamp01(id === "INTENSITY" ? intensityRef.current : moodRef.current);
+    return s?.invert ? 1 - v : v;
+  }, []);
 
   /**
    * Map parameters to features using unified computation from audioTuning.ts
@@ -765,9 +766,12 @@ export default function PlayPage() {
     out.zcr = computedParams.Noise;
     out.flux = computedParams.Motion;
     out.centroid = computedParams.Brightness;
+    // These two measure the sound, so they rest while World Data drives the avatar
+    out.intensity = isWorldDataRef.current ? 0 : shapeOverall("INTENSITY");
+    out.mood = isWorldDataRef.current ? 0 : shapeOverall("MOOD");
     
     return out;
-  }, [getCurrentIntensityForHIG]); // Reads from refs, no stale closures
+  }, [getCurrentIntensityForHIG, shapeOverall]); // Reads from refs, no stale closures
 
   const applyInvertAndGain = useCallback((f: AudioFeatures): AudioFeatures => {
     // First map parameters to features with sensitivity/invert
@@ -777,7 +781,8 @@ export default function PlayPage() {
     const out: AudioFeatures = { ...mapped };
     for (const k of FEATURE_KEYS) {
       const raw = clamp01((out[k] as number) ?? 0);
-      const gained = clamp01(raw * GLOBAL_GAIN);
+      // Intensity and Mood already fill 0..1; more gain would only pin them at the top
+      const gained = k === "intensity" || k === "mood" ? raw : clamp01(raw * GLOBAL_GAIN);
       out[k] = clamp01(invertRef.current[k] ? 1 - gained : gained);
     }
     return out;
@@ -833,6 +838,8 @@ export default function PlayPage() {
       envelope: 140,
       rms: 160,
       centroid: 160,
+      intensity: 160,
+      mood: 160,
       spread: 160,
     }),
     []
@@ -974,31 +981,31 @@ export default function PlayPage() {
     // UI + avatar driving (in World Data mode avatarFeatures is driven by world tick, not audio)
     if (now - lastUiTsRef.current >= 1000 / UI_FPS) {
       lastUiTsRef.current = now;
+      // Compute INTENSITY and MOOD FIRST (they are sources themselves, and HIG needs them)
+      let intensity = 0;
+      let mood = 0;
+      if (raw) {
+        try {
+          const dtLighting = Math.max(0.001, Math.min(0.1, (now - (lastLightingAnalysisRef.current || now)) / 1000));
+          lastLightingAnalysisRef.current = now;
+          const lighting = computeAutoLighting(raw, now, dtLighting, ai);
+          // Guard against NaN/Infinity
+          intensity = Number.isFinite(lighting.INTENSITY) ? lighting.INTENSITY : 0;
+          mood = Number.isFinite(lighting.MOOD) ? lighting.MOOD : 0;
+          intensityRef.current = intensity;
+          moodRef.current = mood;
+        } catch (err) {
+          console.error("[PlayPage] Error computing lighting:", err);
+          intensityRef.current = 0;
+          moodRef.current = 0;
+        }
+      }
+      
       if (!isWorldDataRef.current) {
         const avatarF = applyInvertAndGain(f);
         if (featuresDiffAboveEpsilon(prevAvatarFeaturesRef.current, avatarF)) {
           prevAvatarFeaturesRef.current = avatarF;
           avatarFeaturesLive.set(avatarF);
-        }
-      }
-      
-      // Compute INTENSITY and MOOD FIRST (needed for HIG gate)
-      let intensity = 0;
-      let mood = 0;
-      if (raw) {
-        try {
-          const dtLighting = Math.max(0.001, Math.min(0.1, (now - (lastVuUpdateRef.current || now)) / 1000));
-          lastVuUpdateRef.current = now;
-          const lighting = computeAutoLighting(raw, now, dtLighting, ai);
-          // Guard against NaN/Infinity
-          intensity = Number.isFinite(lighting.INTENSITY) ? lighting.INTENSITY : 0;
-          mood = Number.isFinite(lighting.MOOD) ? lighting.MOOD : 0;
-          vuIntensityLive.set(intensity);
-          vuMoodLive.set(mood);
-        } catch (err) {
-          console.error("[PlayPage] Error computing lighting:", err);
-          vuIntensityLive.set(0);
-          vuMoodLive.set(0);
         }
       }
       
@@ -1038,8 +1045,8 @@ export default function PlayPage() {
       // When World Data + no raw: world tick – do NOT overwrite computedParams (lighting uses audio from lighting-only calls)
       const computedParamsWithLighting = {
         ...computedParams,
-        INTENSITY: intensity,
-        MOOD: mood,
+        INTENSITY: raw ? shapeOverall("INTENSITY") : 0,
+        MOOD: raw ? shapeOverall("MOOD") : 0,
       } as Record<ParameterId | "INTENSITY" | "MOOD", number>;
       
       if (!(isWorldDataRef.current && !raw)) {
@@ -1049,7 +1056,7 @@ export default function PlayPage() {
         }
       }
     }
-  }, [UI_FPS, applyInvertAndGain, isTurningPointTrigger, MIN_GAP_MS, mapParametersToFeatures, getCurrentIntensityForHIG, avatarFeaturesLive, computedParametersLive, vuIntensityLive, vuMoodLive]);
+  }, [UI_FPS, applyInvertAndGain, isTurningPointTrigger, MIN_GAP_MS, mapParametersToFeatures, getCurrentIntensityForHIG, avatarFeaturesLive, computedParametersLive, shapeOverall]);
 
   useEffect(() => {
     onFeaturesRef.current = onFeatures;
@@ -1057,7 +1064,7 @@ export default function PlayPage() {
 
   // -------- UI actions (CRITICAL: update refs immediately) --------
 
-  const toggleTarget = useCallback((paramId: ParameterId, target: string) => {
+  const toggleTarget = useCallback((paramId: SignalId, target: string) => {
     const k = PARAMETER_TO_FEATURE_KEY[paramId];
     setFeatureToMorph((prev) => {
       const cur = prev[k] ?? [];
@@ -1159,7 +1166,7 @@ export default function PlayPage() {
     });
   }, []);
 
-  const clearTargets = useCallback((paramId: ParameterId) => {
+  const clearTargets = useCallback((paramId: SignalId) => {
     const k = PARAMETER_TO_FEATURE_KEY[paramId];
     setFeatureToMorph((prev) => ({ ...prev, [k]: [] }));
     featureToMorphRef.current = { ...(featureToMorphRef.current ?? {}), [k]: [] };
@@ -1177,7 +1184,7 @@ export default function PlayPage() {
     loopIndexRef.current[k] = 0;
   }, []);
 
-  const toggleMode = useCallback((paramId: ParameterId, mode: SignalToggle) => {
+  const toggleMode = useCallback((paramId: SignalId, mode: SignalToggle) => {
     setParameterSettings((prev) => {
       const cur: SignalSettings = prev[paramId] ?? { sensitivity: FIXED_SENSITIVITY, invert: false, HIG: false, art: false };
       return { ...prev, [paramId]: { ...cur, [mode]: !cur[mode] } };
@@ -1260,120 +1267,6 @@ export default function PlayPage() {
     }
   }, [avatarById, avatarOptions]);
 
-  // -----------------------------------------------------------------------------
-  // Outfit toggles (per avatar, persisted)
-  // -----------------------------------------------------------------------------
-
-  const [outfitOptions, setOutfitOptions] = useState<OutfitOption[]>([]);
-  const [outfitVisibility, setOutfitVisibility] = useState<Record<string, boolean>>({});
-  const [outfitEmptyReason, setOutfitEmptyReason] = useState<string>("");
-  const [outfitLoading, setOutfitLoading] = useState<boolean>(false);
-
-  const outfitStorageKey = useCallback((avatarId: string) => `spec_outfit_visibility:${avatarId}`, []);
-
-  // Clear UI when avatar changes (options will be re-discovered on load)
-  useEffect(() => {
-    setOutfitOptions([]);
-    setOutfitVisibility({});
-    setOutfitEmptyReason("");
-    setOutfitLoading(true); // Mark as loading when avatar changes
-  }, [activeAvatarId]);
-
-  const handleOutfitOptions = useCallback(
-    (avatarId: string, options: OutfitOption[], emptyReason?: string) => {
-      // Always accept ALL outfit callbacks - no filtering whatsoever
-      // This ensures outfits always load regardless of:
-      // - Animation state (REST or ANIM)
-      // - Timing issues with avatar state
-      // - Avatar ID mismatches
-      // Only reject if avatarId is completely missing
-      if (!avatarId) return;
-
-      // Always accept and update outfit options
-      setOutfitOptions(options);
-      setOutfitEmptyReason(options.length === 0 ? (emptyReason || "No toggleable outfit nodes were detected in this avatar.") : "");
-      setOutfitLoading(false); // Mark as loaded
-      
-      // Dev-only log for debugging
-      if (process.env.NODE_ENV !== "production" && localStorage.getItem("spec:debug") === "1") {
-        console.log(`[Outfit] outfits discovered = ${options.length} for avatar ${avatarId}`, {
-          activeAvatarId,
-          selectedAvatarId,
-          avatarByIdSize: avatarById.size,
-          accepted: true
-        });
-      }
-
-      let saved: unknown = null;
-      try {
-        const raw = localStorage.getItem(outfitStorageKey(avatarId));
-        saved = raw ? JSON.parse(raw) : null;
-      } catch {
-        saved = null;
-      }
-
-      const savedMap = (saved && typeof saved === "object") ? (saved as Record<string, unknown>) : null;
-      const next: Record<string, boolean> = {};
-      for (const opt of options) {
-        const v = savedMap ? savedMap[opt.id] : undefined;
-        next[opt.id] = typeof v === "boolean" ? v : opt.defaultEnabled;
-      }
-
-      setOutfitVisibility(next);
-    },
-    [activeAvatarId, selectedAvatarId, avatarById, outfitStorageKey]
-  );
-  
-  // Force outfit reload when model is loaded (safety net)
-  // This ensures outfits are always loaded even if callback was missed
-  useEffect(() => {
-    // If we have an active avatar but no outfit options after a delay, 
-    // it might mean the callback was missed - but we can't force reload from here
-    // Instead, we rely on RendererCanvas always calling onOutfitOptions
-    // This effect just ensures loading state doesn't get stuck
-    if (activeAvatarId && outfitOptions.length === 0 && !outfitLoading) {
-      // If we've been waiting too long without options, reset loading state
-      // This prevents "Loading..." from showing forever
-      const timeout = setTimeout(() => {
-        if (outfitOptions.length === 0) {
-          setOutfitLoading(false);
-          setOutfitEmptyReason("Outfit discovery timed out. Please reload the page.");
-        }
-      }, 10000); // 10 second timeout
-      return () => clearTimeout(timeout);
-    }
-  }, [activeAvatarId, outfitOptions.length, outfitLoading]);
-
-  useEffect(() => {
-    if (!activeAvatarId || outfitOptions.length === 0) return;
-    try {
-      localStorage.setItem(outfitStorageKey(activeAvatarId), JSON.stringify(outfitVisibility));
-    } catch {}
-  }, [activeAvatarId, outfitOptions.length, outfitStorageKey, outfitVisibility]);
-
-  const toggleOutfit = useCallback((id: string) => {
-    setOutfitVisibility((prev) => {
-      const cur = !!prev[id];
-      return { ...prev, [id]: !cur };
-    });
-  }, []);
-
-  const selectAllOutfits = useCallback(() => {
-    setOutfitVisibility(() => {
-      const next: Record<string, boolean> = {};
-      for (const o of outfitOptions) next[o.id] = true;
-      return next;
-    });
-  }, [outfitOptions]);
-
-  const clearOutfits = useCallback(() => {
-    setOutfitVisibility(() => {
-      const next: Record<string, boolean> = {};
-      for (const o of outfitOptions) next[o.id] = false;
-      return next;
-    });
-  }, [outfitOptions]);
-
   // Data Drivers Debug: start on mount, stop on unmount
   useEffect(() => {
     DataDrivers.start();
@@ -1451,8 +1344,6 @@ export default function PlayPage() {
           wigglePct={wigglePct}
           lightConfigs={lightConfigs}
           computedParametersRef={computedParametersLive}
-          outfitVisibility={outfitVisibility}
-          onOutfitOptions={handleOutfitOptions}
           parameterSettings={parameterSettings}
           featureTriggersRef={featureTriggersRef}
           wireframeEnabled={wireframeEnabled}
@@ -1461,11 +1352,6 @@ export default function PlayPage() {
           presetClickToken={presetClickToken}
         />
         <CamButtons active={activeCam} onPick={pickCam} />
-      </div>
-
-      <div className="meters">
-        <VuMeter label="Intensity" valueRef={vuIntensityLive} isIntensity={true} active={isPlaying} />
-        <VuMeter label="Mood" valueRef={vuMoodLive} isIntensity={false} active={isPlaying} />
       </div>
 
       <SignalPanel
@@ -1491,12 +1377,6 @@ export default function PlayPage() {
         <div className="panel controlPanel">
           <CamButtons active={activeCam} onPick={pickCam} />
           <AvatarSection
-            outfits={outfitOptions}
-            outfitVisibility={outfitVisibility}
-            outfitLoading={outfitLoading}
-            onToggleOutfit={toggleOutfit}
-            onAllOutfits={selectAllOutfits}
-            onNoOutfits={clearOutfits}
             morphs={visibleMorphs}
             morphValues={userMorphValues}
             onMorph={setMorph}
