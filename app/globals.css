@@ -411,6 +411,17 @@ input[type="range"]:disabled {
   color: var(--accent);
 }
 
+.cams.mouse {
+  align-items: center;
+  border-top: 1px solid var(--line);
+}
+
+.cams.mouse span {
+  flex: 1;
+  text-align: center;
+  color: var(--muted);
+}
+
 .stage > .cams {
   display: none;
 }

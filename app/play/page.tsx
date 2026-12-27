@@ -2,7 +2,7 @@
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import * as THREE from "three";
-import RendererCanvas from "../../components/RendererCanvas";
+import RendererCanvas, { type MouseMode } from "../../components/RendererCanvas";
 import AudioController, { AudioFeatures, type InputSource, type LightingRawFeatures } from "../../components/AudioController";
 import { getDefaultAvatar, loadAvatarRegistry, type AvatarEntry } from "../../lib/avatars/avatarRegistry";
 import { getProfile } from "../../lib/avatars/profileRegistry";
@@ -138,6 +138,20 @@ function CamButtons({ active, onPick }: { active: CamId; onPick: (cam: CamId) =>
   );
 }
 
+function MouseButtons({ active, onPick }: { active: MouseMode; onPick: (mode: MouseMode) => void }) {
+  return (
+    <div className="cams mouse" role="group" aria-label="Mouse">
+      <span aria-hidden="true">Mouse</span>
+      <button type="button" aria-pressed={active === "camera"} title="Drag to move around the avatar" onClick={() => onPick("camera")}>
+        Camera
+      </button>
+      <button type="button" aria-pressed={active === "model"} title="Press on the avatar and drag: gravity leans that way. Drag beside it to move the camera." onClick={() => onPick("model")}>
+        Model
+      </button>
+    </div>
+  );
+}
+
 export default function PlayPage() {
   /** Global gain (affects waveform + avatar, not volume) */
   const GLOBAL_GAIN = 1.25;
@@ -172,6 +186,7 @@ export default function PlayPage() {
   // Wireframe toggle: render avatar as wireframe only (materials stored in mesh.userData.originalMaterial)
   // Initialize with default; load from localStorage after mount (prevents hydration mismatch)
   const [wireframeEnabled, setWireframeEnabled] = useState<boolean>(false);
+  const [mouseMode, setMouseMode] = useState<MouseMode>("camera");
 
   // Wireframe is on unless the user has turned it off. Turning it on for the first time also dims
   // the lights; a stored choice already has its light levels saved, so those are left alone.
@@ -1322,6 +1337,7 @@ export default function PlayPage() {
         {labPanel && labState && <RealismLabPanel state={labState} onChange={setLabState} />}
         <RendererCanvas
           labState={labState}
+          mouseMode={mouseMode}
           modelUrl={activeAvatar.modelUrl}
           selectedAvatarId={selectedAvatarId}
           onAvatarLoadError={handleAvatarLoadError}
@@ -1406,6 +1422,7 @@ export default function PlayPage() {
         />
         <div className="panel controlPanel">
           <CamButtons active={activeCam} onPick={pickCam} />
+          <MouseButtons active={mouseMode} onPick={setMouseMode} />
           <AvatarSection
             morphs={visibleMorphs}
             morphValues={userMorphValues}

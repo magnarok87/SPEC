@@ -8,6 +8,8 @@ import { OrbitControls } from "three/addons/controls/OrbitControls.js";
 import { EffectComposer } from "three/addons/postprocessing/EffectComposer.js";
 import { RenderPass } from "three/addons/postprocessing/RenderPass.js";
 import { BypassableBloomPass } from "@/lib/render/BypassableBloomPass";
+import { borrowSkinShapes } from "@/lib/render/borrowSkinShapes";
+import { GravityPull, PullPointer } from "@/lib/render/gravityPull";
 import { pruneUnusedRig } from "@/lib/render/pruneUnusedRig";
 import { applyRealism, createStudioReflections, enableAvatarShadow, getRenderQuality, watchFrameRate } from "@/lib/render/realism";
 import { createWiggleController, type WiggleController } from "@/lib/Wiggle";
@@ -120,6 +122,8 @@ const DEFAULT_CAMERA_PRESETS: Record<string, { pos: { x: number; y: number; z: n
   cam3: { pos: { x: 0, y: 1.46, z: 0.4 }, targetY: 1.46 },
 };
 
+export type MouseMode = "camera" | "model";
+
 type RendererCanvasProps = {
   modelUrl?: string; // DEPRECATED: Use selectedAvatarId instead
   selectedAvatarId?: string; // Avatar ID selected by user (triggers transition with 2s delay)
@@ -187,6 +191,8 @@ type RendererCanvasProps = {
   
   /** When true, shows wireframe overlay on top of avatar (overlay only, avatar materials unchanged) */
   wireframeEnabled?: boolean;
+  /** What the mouse does over the avatar: turns the camera, or leans gravity so the figure sways */
+  mouseMode?: MouseMode;
   /** Realism lab switches (null = the earlier version, see lib/render/lab/settings.ts) */
   labState?: LabState | null;
   /** Rotation speed 0..1: 0 = off, 1 = 1 revolution per second (360° in 1s). Delta-time based. */
@@ -369,6 +375,7 @@ export default function RendererCanvas({
   onAvatarLoadStart,
   onAvatarLoadProgress,
   onAvatarLoadComplete,
+  mouseMode = "camera",
   enableOrbitControls = true,
   isCanvasOnly = false,
   logMorphTargets = true,
@@ -634,6 +641,11 @@ export default function RendererCanvas({
   const sharedWireOverlayMatRef = useRef<THREE.MeshBasicMaterial | null>(null);
   const labStateRef = useRef(labState);
   labStateRef.current = labState;
+  // Outlives a reload of the model, like the wireframe material it is part of
+  const [gravityPull] = useState(() => new GravityPull());
+  useEffect(() => {
+    gravityPull.active = mouseMode === "model" && !isCanvasOnly;
+  }, [gravityPull, mouseMode, isCanvasOnly]);
   const [webglMissing, setWebglMissing] = useState(false);
   const wireframeEnabledRef = useRef(wireframeEnabled);
   wireframeEnabledRef.current = wireframeEnabled;
@@ -1013,6 +1025,8 @@ export default function RendererCanvas({
       controls.update();
     }
     
+    const pullPointer = isCanvasOnly ? null : new PullPointer(gravityPull, renderer, scene, camera, controls, () => gltfRoot);
+
     // Canvas-only: receive mixer time from main – no local animation driver (pure snapshot)
     const receivedMixerTimeRef = { current: null as number | null };
     
@@ -1456,6 +1470,7 @@ export default function RendererCanvas({
           gltfRoot = gltf.scene;
           const worn = currentProfileRef.current?.outfit;
           if (worn) removeUnwornOutfits(gltfRoot, worn, gltf.animations ?? []);
+          borrowSkinShapes(gltfRoot, "OUTFIT-Stockings", ["BODY", "LEG"], ["Fitness", "Fat", "Male"]);
           characterGroup.add(gltfRoot);
           gltfRootForBoneLookupRef.current = gltfRoot;
           if (DEBUG_LOAD_DETERMINISM) console.log("[Load] model loaded, added to scene, loadId:", thisLoadId);
@@ -1640,6 +1655,8 @@ export default function RendererCanvas({
             : null;
 
           lab?.attach(gltf, gltfRoot, morphSlots).catch((e) => console.error("[lab]", e));
+          gravityPull.clear();
+          gravityPull.attach(gltfRoot, wireMat);
 
           // Offset avatar forward (+Z) so rotation center appears 1.5% further back (-Z)
           gltfRoot.position.z = targetHeight * 0.015;
@@ -1936,6 +1953,7 @@ export default function RendererCanvas({
           const clamped = Math.max(0, Math.min(0.8, next));
           wireframeOpacityRef.current = clamped;
           wireMat.opacity = clamped;
+          gravityPull.update(Math.min(0.1, dt));
           const wireVisible = clamped > 0.001;
           for (const overlay of wireOverlays) overlay.visible = wireVisible;
         }
@@ -2993,6 +3011,7 @@ export default function RendererCanvas({
       scene.remove(characterGroup);
       sceneRef.current = null;
 
+      pullPointer?.dispose();
       lab?.dispose();
       reflections.dispose();
       composer.dispose();

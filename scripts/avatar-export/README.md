@@ -1,6 +1,6 @@
 # Avatar export
 
-Makes `Female-realism-v2.glb` from today's GLB and the full source model. The source files are only read. Work on copies.
+Makes `Female-realism-v3.glb` from today's GLB and the full source model. The source files are only read. Work on copies.
 
 You need Blender 4.3 or newer and Python 3.11 with `numpy scipy pillow`.
 
@@ -11,7 +11,7 @@ blender -b --factory-startup --enable-autoexec work.blend   --python dump_blend.
 
 # 2. Build the GLB files. Takes about 20 seconds.
 python build_glb.py --base Female-lossless.glb --source source.npz --work work.npz \
-  --textures Character_TTC01_Textures --out Female-realism-v2.glb
+  --textures Character_TTC01_Textures --out Female-realism-v3.glb
 ```
 
 - `source.blend`: a copy of `girl-rigged/Character_TTC01_V2.blend`
@@ -36,7 +36,7 @@ Added:
 
 Changed:
 
-- Underwear follows the skin under it: same shapes, same bones. Tapes move as stiff pieces and keep their outline.
+- Underwear and stockings follow the skin under them: same shapes, same bones. Tapes move as stiff pieces and keep their outline.
 - The edges there were before splitting lie last in each index list as triangles without area (`extras.wireStart`). The wireframe draws only those.
 
 Removed: outfits not worn, bones that move nothing, white vertex colours and the default weight on `Male`.

@@ -4,7 +4,7 @@
 
 > **Oppdatert 27. desember:** Versjonen er nå standard på datamaskin, med Porer på og Portrettlinse av etter ditt valg. Telefoner har den tidligere versjonen. `?lab` viser panelet, `?lab=old` viser den tidligere versjonen. Tallene og bildene under er fra testversjonen før dette.
 >
-> **Modell v2, ikke lagt ut ennå:** Rundere kropp, også med Chest, Butt, Fitness og Fat. Undertøyet følger huden: med alle fire på fullt ligger 1–2 % under huden mot 36 % før. Wiggle følger kroppsbevegelsene. 238 bilder/s i standardvisning mot 319 i den tidligere versjonen. Filen er 54,5 MB.
+> **Modell v2, ute siden 27.12.2026:** Rundere kropp, også med Chest, Butt, Fitness og Fat. Undertøyet følger huden: med alle fire på fullt ligger 1–2 % under huden mot 36 % før. Wiggle følger kroppsbevegelsene. 238 bilder/s i standardvisning mot 319 i den tidligere versjonen. Filen er 54,5 MB.
 
 ## Konklusjon
 
@@ -26,7 +26,7 @@ To funn betyr mest:
 
 Bilder: [ansikt](docs/realism/1-face.jpg) · [skuldre](docs/realism/2-shoulders.jpg) · [profil](docs/realism/3-profile.jpg) · [standardvisning](docs/realism/4-default-view.jpg) · [nærbilder](docs/realism/5-close-up.jpg) · [kombinasjoner på full styrke](docs/realism/6-combinations.jpg) · [hvert uttrykk på full styrke](docs/realism/9-full-strength.jpg) · [kroppsbevegelser](docs/realism/7-body-moves.jpg) · [én effekt om gangen](docs/realism/8-one-at-a-time.jpg)
 
-Alle bildene er tatt med kjolen på. Den er bare med i testkopien; antrekket i modellfilen er Tapes og Underwear.
+Alle bildene er tatt med kjolen på. Den er bare med i testkopien; antrekket i modellfilen er Tapes, Underwear og, fra v3, Stockings.
 
 ## Slik ser du det selv
 

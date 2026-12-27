@@ -119,8 +119,10 @@ export function tearMaterial(reflections: THREE.Texture): THREE.MeshStandardMate
   });
 }
 
-/** Little light finds its way to the back of the mouth */
+/** Little light finds its way to the back of the mouth. The tongue lies far back at rest but is seen when it comes
+ *  forward, so only its root is darkened. */
 export function extendMouth(material: THREE.MeshStandardMaterial, enabled: { value: number }) {
+  const tongue = /Tongue/.test(material.name);
   const baseKey = material.customProgramCacheKey();
   material.onBeforeCompile = (shader) => {
     shader.uniforms.uLabMouth = enabled;
@@ -131,13 +133,18 @@ export function extendMouth(material: THREE.MeshStandardMaterial, enabled: { val
       .replace("#include <common>", "#include <common>\nvarying vec2 vLabDepth;\nuniform float uLabMouth;")
       .replace(
         "#include <opaque_fragment>",
-        `float inward = smoothstep( 0.04, 0.07, vLabDepth.x ); // molars to front teeth, in metres
+        `${
+          tongue
+            ? "float lit = mix( 0.3, 1.0, smoothstep( 0.012, 0.045, vLabDepth.x ) ); // root to tip, in metres"
+            : `float inward = smoothstep( 0.04, 0.07, vLabDepth.x ); // molars to front teeth, in metres
         inward *= mix( 0.4, 1.0, smoothstep( -0.3, 0.4, vLabDepth.y ) ); // the palate and the backs of teeth see no light
-        float open = mix( 1.0, mix( 0.03, 0.92, inward * sqrt( inward ) ), uLabMouth );
+        float lit = mix( 0.03, 0.92, inward * sqrt( inward ) );`
+        }
+        float open = mix( 1.0, lit, uLabMouth );
         outgoingLight *= vec3( pow( open, 0.92 ), open, open );
         #include <opaque_fragment>`
       );
   };
-  material.customProgramCacheKey = () => baseKey + "-lab-mouth";
+  material.customProgramCacheKey = () => baseKey + (tongue ? "-lab-tongue" : "-lab-mouth");
   material.needsUpdate = true;
 }

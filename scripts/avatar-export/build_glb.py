@@ -22,14 +22,14 @@ from glb_io import Reader, Writer
 ap = argparse.ArgumentParser()
 for f in ("base", "source", "work", "textures", "out"):
     ap.add_argument("--" + f, required=True)
-ap.add_argument("--keep", default="", help="garments to keep besides Tapes and Underwear")
+ap.add_argument("--keep", default="", help="garments to keep besides Tapes, Underwear and Stockings")
 ap.add_argument("--edge", type=float, default=6, help="split curved head edges longer than this, in mm. 0 = off")
 ap.add_argument("--bulge", type=float, default=0.4, help="split body edges the curve rises more than this above, in mm")
 opt = ap.parse_args()
 
 G, SRC, WORK = Reader(opt.base), np.load(opt.source), np.load(opt.work)
 J = G.json
-WORN = ["Tapes", "Underwear"] + [k for k in opt.keep.split(",") if k]
+WORN = ["Tapes", "Underwear", "Stockings"] + [k for k in opt.keep.split(",") if k]
 OFFSET = np.median(WORK["Body|Basis"] - SRC["Body|Basis"], 0)
 
 # Today's names are single shapes from the source rig (measured similarity 0.999 or better)
@@ -396,12 +396,12 @@ def smooth_skin(q, P):
     return unit(n)[w]
 
 
-def dress(p, before, after, gap=0.0009, evener=3, stiff=False):
+def dress(p, before, after, gap=0.0009, evener=3, stiff=False, edge=0.005, bulge=None):
     """Fastens cloth to the skin: every point keeps its height above the same spot, whatever the body does.
     `before` is the skin the cloth was made for, `after` the rounded one. Shapes and bone weights come from the skin.
     `stiff` is for tape: each piece moves as a whole and keeps its outline."""
     if not stiff:
-        split_long_edges(p, 0.005, min_angle=np.radians(2))
+        split_long_edges(p, edge, min_angle=np.radians(2), bulge=bulge)
     _, w = np.unique(np.round(p.pos * 1e6).astype("i8"), axis=0, return_inverse=True)
     w = w.ravel()
     m = w.max() + 1
@@ -543,10 +543,12 @@ if opt.edge:
     assert open_edges(whole) == holes, "splitting left cracks in the skin"
     separated(whole, skin_parts)
 new_skin = Skin(whole, whole.pos)
-for g in ("OUTFIT-Underwear", "OUTFIT-Tapes"):
+# stockings are large and lie on smooth legs, so they need fewer points than the underwear
+FIT = {"OUTFIT-Tapes": {"stiff": True}, "OUTFIT-Stockings": {"edge": 0.012, "bulge": 0.0003}}
+for g in ("OUTFIT-Underwear", "OUTFIT-Stockings", "OUTFIT-Tapes"):
     for p in meshes[g]:
         k, c = len(p.index), open_edges(p)
-        dress(p, old_skin, new_skin, stiff=g == "OUTFIT-Tapes")
+        dress(p, old_skin, new_skin, **FIT.get(g, {}))
         assert open_edges(p) == c, "splitting left cracks in " + g
         print(g, "triangles", k, "->", len(p.index), "shapes", list(p.shapes))
     every = list(dict.fromkeys(n for p in meshes[g] for n in p.shapes))

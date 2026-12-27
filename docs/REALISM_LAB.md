@@ -13,7 +13,7 @@ How the avatar is drawn and moved on computers. Phones keep the earlier version 
 
 Effect names: `wrinkles scatter pores eyes mouth light tone lens film expressions timing alive body`. Turn Wireframe off to see the skin.
 
-With `npm run dev` the model is read from `public/models/Female-realism-v2.glb`. The website reads it from Vercel Blob, folder `models`, same file name. `NEXT_PUBLIC_LAB_MODEL_URL` overrides both. If the file is missing, today's model is used.
+With `npm run dev` the model is read from `public/models/Female-realism-v3.glb`. The website reads it from Vercel Blob, folder `models`, same file name. `NEXT_PUBLIC_LAB_MODEL_URL` overrides both. If the file is missing, today's model is used.
 
 ## Where things are
 
@@ -45,3 +45,9 @@ To add a move: add its name to `BODY_MOVES` and use its value in `pose()`.
 - The material that draws the light into the texture must not read that texture. `skinBlur.ts` gives it its own uniforms.
 - A shader can use 16 textures, so the three wrinkle sets share one picture.
 - Only one `HEAD_Ticks` shape is shown at a time. They are whole-head turns and cannot be added together.
+
+## Mouse mode
+
+`Mouse: Camera | Model` in the panel, computers only. In Model, press on the avatar and drag: the region around the pointer sways and swings back (`lib/render/gravityPull.ts`). Drag beside the avatar to move the camera. Points are moved by their place in the room alone, so skin and garments stay together.
+
+The older avatar files have stockings without the `Fitness` shape. `lib/render/borrowSkinShapes.ts` takes it from the skin when the model loads.

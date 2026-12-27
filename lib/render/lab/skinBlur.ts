@@ -38,6 +38,7 @@ export class SkinScatter {
       // This drawing makes the blurred light, so it must not read it
       shader.uniforms.uLabScatter = { value: 0 };
       shader.uniforms.uLabIrradiance = { value: null };
+      shader.uniforms.uPullOn = { value: 0 }; // unfolded: moving points would tear it
       shader.vertexShader = shader.vertexShader.replace(
         "#include <project_vertex>",
         "#include <project_vertex>\ngl_Position = vec4( vMapUv * 2.0 - 1.0, 0.0, 1.0 );"
