@@ -594,9 +594,10 @@ html[data-debug] .rendererDebugOverlay {
 
 @media (max-width: 900px) {
   :root {
-    --row: 38px;
+    --row: 32px;
     --pad: 14px;
-    --dock: 316px;
+    /* Every tab is as tall as the fullest one: the seven sliders under Avatar */
+    --dock: calc(var(--row) * 7 + 10px);
   }
 
   .app {
@@ -663,6 +664,10 @@ html[data-debug] .rendererDebugOverlay {
     height: 36px;
   }
 
+  .row .dropdown {
+    height: 28px;
+  }
+
   .choice,
   .popoverFoot button {
     min-height: 40px;
@@ -677,6 +682,7 @@ html[data-debug] .rendererDebugOverlay {
 
   .dock > .panel {
     height: min(var(--dock), 44vh);
+    scrollbar-width: none;
     overflow-y: auto;
     overscroll-behavior: contain;
   }
@@ -695,7 +701,7 @@ html[data-debug] .rendererDebugOverlay {
   }
 
   .sourceSwitch {
-    height: 48px;
+    height: 40px;
   }
 
   .inputView {
@@ -722,11 +728,12 @@ html[data-debug] .rendererDebugOverlay {
 
   .choices.isLarge {
     gap: 6px;
-    padding: 6px 0;
+    padding: 5px 0;
   }
 
+  /* Four rows share the height of the tab */
   .choices.isLarge .choice {
-    min-height: 60px;
+    min-height: max(44px, calc((var(--dock) - 38px) / 4));
     padding: 0 14px;
   }
 
@@ -738,7 +745,7 @@ html[data-debug] .rendererDebugOverlay {
 
   .tabs button {
     flex: 1;
-    height: 50px;
+    height: 44px;
     font-size: 13px;
     letter-spacing: 0.06em;
     text-transform: uppercase;
