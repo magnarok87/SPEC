@@ -18,6 +18,8 @@ import {
 import { computeUiParameters } from "../../lib/audioTuning";
 import { initCanvasStateSync, openCanvasOnlyWindow } from "../../lib/canvasStateSync";
 import AvatarLoadingBar from "../../components/AvatarLoadingBar";
+import RealismLabPanel from "../../components/RealismLabPanel";
+import { BODY_MOVES, readLabState, type LabState } from "../../lib/render/lab/settings";
 import { DEFAULT_LIGHT_CONFIGS, getLightConfigs, setLightConfigs, type LightConfigs } from "../../lib/lightStorage";
 import { computeAutoLighting } from "../../lib/lighting/lightingDirector";
 import { DataDrivers } from "../../lib/drivers/DataDrivers";
@@ -155,6 +157,9 @@ export default function PlayPage() {
   
   // Camera preset: cam1 | cam2 | cam3 (total, halvnær, nært forfra)
   const [activeCam, setActiveCam] = useState<CamId>("cam1");
+  // Realism lab (?lab). Read after mount: the server does not know the address.
+  const [labState, setLabState] = useState<LabState | null>(null);
+  useEffect(() => setLabState(readLabState(window.location.search)), []);
   /** Increments on every preset click so renderer resets camera to preset (also when re-clicking same preset) */
   const [presetClickToken, setPresetClickToken] = useState(0);
   /** Phone layout: which tab is open. The desktop layout shows everything at once. */
@@ -413,13 +418,15 @@ export default function PlayPage() {
   }, [availableMorphKeys]);
 
   // Kun morphs fra morphConfig under "øvrige morphs" (ekskluderer Kun bruker)
+  const labBody = labState?.body === true;
   const AUDIO_MORPH_OPTIONS = useMemo(() => {
     const cfg = profile?.morphConfig;
     if (!cfg) return [];
-    return Object.keys(cfg)
+    const face = Object.keys(cfg)
       .filter((k) => !userMorphKeys.has(k))
       .sort();
-  }, [profile?.morphConfig, userMorphKeys]);
+    return labBody ? [...BODY_MOVES.map((m) => `BODY_${m}`), ...face] : face;
+  }, [profile?.morphConfig, userMorphKeys, labBody]);
 
   const AUDIO_MORPH_OPTIONS_REF = useRef<string[]>([]);
   useEffect(() => {
@@ -690,6 +697,19 @@ export default function PlayPage() {
     return out;
   }, [avatarFeaturesLive]);
 
+  // What the avatar reads: the value of this very frame in the realism lab, otherwise the shared one
+  const labTimingRef = useRef(false);
+  useEffect(() => {
+    labTimingRef.current = labState?.timing === true;
+  }, [labState]);
+  const freshFeaturesRef = useRef<AudioFeatures | null>(null);
+  const [faceFeatures] = useState(() => ({
+    get current(): AudioFeatures {
+      const fresh = labTimingRef.current && isPlayingRef.current && !isWorldDataRef.current ? freshFeaturesRef.current : null;
+      return fresh ?? avatarFeaturesLive.current;
+    },
+  }));
+
   const prevAvatarFeaturesRef = useRef<AudioFeatures | null>(null);
   const prevComputedParametersRef = useRef<Record<string, number> | null>(null);
   // World Data drives morphs, triggers and levels (same path as audio)
@@ -773,11 +793,8 @@ export default function PlayPage() {
     return out;
   }, [getCurrentIntensityForHIG, shapeOverall]); // Reads from refs, no stale closures
 
-  const applyInvertAndGain = useCallback((f: AudioFeatures): AudioFeatures => {
-    // First map parameters to features with sensitivity/invert
-    const mapped = mapParametersToFeatures(f);
-    
-    // Then apply legacy invert/gain for backwards compatibility
+  /** Second half of applyInvertAndGain, for values that are already mapped */
+  const invertAndGainMapped = useCallback((mapped: AudioFeatures): AudioFeatures => {
     const out: AudioFeatures = { ...mapped };
     for (const k of FEATURE_KEYS) {
       const raw = clamp01((out[k] as number) ?? 0);
@@ -786,7 +803,12 @@ export default function PlayPage() {
       out[k] = clamp01(invertRef.current[k] ? 1 - gained : gained);
     }
     return out;
-  }, [mapParametersToFeatures]);
+  }, []);
+
+  const applyInvertAndGain = useCallback(
+    (f: AudioFeatures): AudioFeatures => invertAndGainMapped(mapParametersToFeatures(f)),
+    [mapParametersToFeatures, invertAndGainMapped]
+  );
 
   // When everything stops, ease the avatar back to rest instead of freezing it mid-expression
   useEffect(() => {
@@ -913,6 +935,8 @@ export default function PlayPage() {
     if (!isLightingOnlyCall) {
     // Use MAPPED values (after parameter processing) instead of RAW
     const mappedFeatures = mapParametersToFeatures(f);
+    // With muscle timing the face follows the sound in every frame; the panels stay at UI_FPS
+    if (labTimingRef.current && !isWorldDataRef.current) freshFeaturesRef.current = invertAndGainMapped(mappedFeatures);
     
     // First, detect triggers for ALL FeatureKeys that have routing (for ART mode)
     // This ensures ART gets trigger signals even when LOOP/RANDOM is not active
@@ -1056,7 +1080,7 @@ export default function PlayPage() {
         }
       }
     }
-  }, [UI_FPS, applyInvertAndGain, isTurningPointTrigger, MIN_GAP_MS, mapParametersToFeatures, getCurrentIntensityForHIG, avatarFeaturesLive, computedParametersLive, shapeOverall]);
+  }, [UI_FPS, applyInvertAndGain, invertAndGainMapped, isTurningPointTrigger, MIN_GAP_MS, mapParametersToFeatures, getCurrentIntensityForHIG, avatarFeaturesLive, computedParametersLive, shapeOverall]);
 
   useEffect(() => {
     onFeaturesRef.current = onFeatures;
@@ -1291,7 +1315,9 @@ export default function PlayPage() {
     <main className="app">
       <div className="stage">
         <AvatarLoadingBar visible={isAvatarLoading} progress={avatarLoadProgress} />
+        {labState && <RealismLabPanel state={labState} onChange={setLabState} />}
         <RendererCanvas
+          labState={labState}
           modelUrl={activeAvatar.modelUrl}
           selectedAvatarId={selectedAvatarId}
           onAvatarLoadError={handleAvatarLoadError}
@@ -1326,7 +1352,7 @@ export default function PlayPage() {
                 canvasStreamCapturePendingRef.current = false;
               });
           }}
-          featuresRef={avatarFeaturesLive}
+          featuresRef={faceFeatures}
           targetHeight={1.6}
           positionOffset={[0, 0, 0]}
           enableAnimation={true}

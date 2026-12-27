@@ -41,3 +41,7 @@ yarn-error.log*
 next-env.d.ts
 
 # Large GLB assets tracked via Git LFS
+
+# Source model and local test model: never in git
+/girl-rigged/
+/public/models/Female-realism-v1.glb

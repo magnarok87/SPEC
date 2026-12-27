@@ -11,6 +11,8 @@ import { BypassableBloomPass } from "@/lib/render/BypassableBloomPass";
 import { pruneUnusedRig } from "@/lib/render/pruneUnusedRig";
 import { applyRealism, createStudioReflections, enableAvatarShadow, getRenderQuality, watchFrameRate } from "@/lib/render/realism";
 import { createWiggleController, type WiggleController } from "@/lib/Wiggle";
+import type { RealismLab } from "@/lib/render/lab";
+import { LAB_MODEL_URL, readLabState, type LabState } from "@/lib/render/lab/settings";
 
 // Debug logging gate: only log when explicitly enabled via localStorage
 const DEV_LOGS = typeof window !== "undefined" && 
@@ -185,6 +187,8 @@ type RendererCanvasProps = {
   
   /** When true, shows wireframe overlay on top of avatar (overlay only, avatar materials unchanged) */
   wireframeEnabled?: boolean;
+  /** Realism lab switches (only with ?lab in the address, see lib/render/lab/settings.ts) */
+  labState?: LabState | null;
   /** Rotation speed 0..1: 0 = off, 1 = 1 revolution per second (360° in 1s). Delta-time based. */
   rotationSpeed?: number;
   /** Camera preset: cam1=total, cam2=halvnær, cam3=nært forfra */
@@ -397,6 +401,7 @@ export default function RendererCanvas({
   featureTriggers = {},
   featureTriggersRef: featureTriggersRefFromParent,
   wireframeEnabled = false,
+  labState = null,
   rotationSpeed = 0,
   activeCam = "cam1",
   presetClickToken = 0,
@@ -627,6 +632,9 @@ export default function RendererCanvas({
   const sceneRef = useRef<THREE.Scene | null>(null);
   // Wireframe overlay only (no material changes to avatar)
   const sharedWireOverlayMatRef = useRef<THREE.MeshBasicMaterial | null>(null);
+  const labStateRef = useRef(labState);
+  labStateRef.current = labState;
+  const [webglMissing, setWebglMissing] = useState(false);
   const wireframeEnabledRef = useRef(wireframeEnabled);
   wireframeEnabledRef.current = wireframeEnabled;
   const WIREFRAME_FADE_DURATION_MS = 2000;
@@ -722,7 +730,18 @@ export default function RendererCanvas({
 
     // antialias is off on purpose: the scene is rendered into the composer's targets, and only
     // full-screen quads reach the default framebuffer, so MSAA there costs memory without effect.
-    const renderer = new THREE.WebGLRenderer({ antialias: false, powerPreference: "high-performance" });
+    let renderer: THREE.WebGLRenderer;
+    try {
+      renderer = new THREE.WebGLRenderer({ antialias: false, powerPreference: "high-performance" });
+    } catch (err) {
+      // No WebGL (switched off, blocked or no graphics card). Unhandled, this takes down the whole page.
+      console.error("[RendererCanvas] WebGL is not available:", err);
+      sceneRef.current = null;
+      setWebglMissing(true);
+      setDbg((d) => ({ ...d, phase: "ERROR", err: "WebGL is not available", last: "no WebGL" }));
+      onAvatarLoadCompleteRef.current?.();
+      return;
+    }
     renderer.setPixelRatio(Math.min(window.devicePixelRatio, MAX_PIXEL_RATIO));
     renderer.setSize(w0, h0);
     renderer.outputColorSpace = THREE.SRGBColorSpace;
@@ -825,6 +844,12 @@ export default function RendererCanvas({
       ["Top", top],
       ["Ambient", ambient],
     ]);
+
+    // Realism lab: loaded only with ?lab in the address
+    const labStart = isCanvasOnly ? null : readLabState(window.location.search);
+    const labModule = labStart ? import("@/lib/render/lab") : null;
+    let lab: RealismLab | null = null;
+    let labLast = performance.now();
 
     // Light update smoothing (exponential lerp rate per frame at 60fps)
     const LIGHT_SMOOTH_RATE = 0.15; // 0..1, higher = faster
@@ -1258,7 +1283,8 @@ export default function RendererCanvas({
     if (shouldLoadModel) {
       const loader = new GLTFLoader();
       const urlToLoad = currentModelUrlRef.current;
-      console.log("[RendererCanvas] ✅ Loading model:", urlToLoad);
+      let fetchUrl = labStart && !window.location.search.includes("labModel=today") ? LAB_MODEL_URL : urlToLoad;
+      console.log("[RendererCanvas] ✅ Loading model:", fetchUrl);
       setDbg((d) => ({ ...d, phase: "LOADING", last: "starting GLTFLoader.load()", url: urlToLoad }));
 
       // Reset wiggle controller on avatar reload
@@ -1286,11 +1312,17 @@ export default function RendererCanvas({
 
       const doHandleError = (err: unknown) => {
         if (loadIdRef.current !== thisLoadId) return;
+        if (fetchUrl !== urlToLoad && err instanceof Error && err.message === "HTTP 404") {
+          console.warn("[lab] The test model is not uploaded, using today's model");
+          fetchUrl = urlToLoad;
+          void loadWithRetry(fetchUrl);
+          return;
+        }
         if (retryCount < MAX_RETRIES) {
           retryCount++;
           console.warn(`[RendererCanvas] ⚠️ Load failed, retry ${retryCount}/${MAX_RETRIES} in ${RETRY_DELAY_MS}ms`);
           setDbg((d) => ({ ...d, last: `retry ${retryCount}/${MAX_RETRIES}...` }));
-          retryTimeoutId = setTimeout(() => loadWithRetry(urlToLoad), RETRY_DELAY_MS);
+          retryTimeoutId = setTimeout(() => loadWithRetry(fetchUrl), RETRY_DELAY_MS);
           return;
         }
         console.error("[RendererCanvas] ❌ Failed to load model after retries:", err);
@@ -1379,6 +1411,12 @@ export default function RendererCanvas({
           });
 
           if (loadIdRef.current !== thisLoadId) return;
+
+          if (labModule && labStart && !lab) {
+            const { RealismLab } = await labModule;
+            if (loadIdRef.current !== thisLoadId) return;
+            lab = new RealismLab({ scene, camera, controls, renderer, composer, key, lights, reflections: reflections.texture }, labStateRef.current ?? labStart);
+          }
 
           // Parse GLB — data already in memory, no progress callback needed
           loader.parse(buffer, "",
@@ -1589,6 +1627,8 @@ export default function RendererCanvas({
             ? applyRealism(gltfRoot, materialNames, reflections.texture, Math.min(8, renderer.capabilities.getMaxAnisotropy()))
             : null;
 
+          lab?.attach(gltf, gltfRoot, morphSlots).catch((e) => console.error("[lab]", e));
+
           // Offset avatar forward (+Z) so rotation center appears 1.5% further back (-Z)
           gltfRoot.position.z = targetHeight * 0.015;
 
@@ -1751,7 +1791,7 @@ export default function RendererCanvas({
           doHandleError(fetchErr);
         }
       };
-      loadWithRetry(urlToLoad);
+      loadWithRetry(fetchUrl);
     } // Close if (shouldLoadModel)
 
     const clock = new THREE.Clock();
@@ -1817,7 +1857,14 @@ export default function RendererCanvas({
         const lit = 0.5 * key.intensity + 0.2 * fill.intensity + 0.15 * rim.intensity + 0.15 * top.intensity;
         setReflectionLevel(Math.max(lit, 0.3 * ambient.intensity) / 1.5);
       }
-      composer.render();
+      if (lab) {
+        const t = performance.now();
+        if (labStateRef.current) lab.state = labStateRef.current;
+        lab.setResting((selectedAnimRef.current || REST_KEY) === REST_KEY);
+        lab.after(Math.min(0.1, (t - labLast) / 1000), featRef.current?.rms ?? 0);
+        labLast = t;
+        lab.draw(() => composer.render());
+      } else composer.render();
       lastPolygonCount = renderer.info.render.triangles || 0;
       renderer.info.reset();
       onAfterRenderRef.current?.();
@@ -1842,6 +1889,7 @@ export default function RendererCanvas({
 
     const animate = () => {
       let rendered = false; // exactly one render per frame
+      lab?.before();
       try {
       // When stream or fullscreen canvas-only view: use setInterval so we're not throttled when window loses focus or is occluded
       if (shouldUseInterval() && !intervalFallbackActive) {
@@ -2380,7 +2428,7 @@ export default function RendererCanvas({
               // SELECTED GATE: Only process morphs that are selected (already gated above)
               
               const prevApplied = morphSmooth.get(mk) ?? 0;
-              const applied = prevApplied + (target - prevApplied) * SMOOTH;
+              const applied = lab?.smooth(mk, prevApplied, target, dt) ?? prevApplied + (target - prevApplied) * SMOOTH;
               
               // Track for next frame
               morphSmooth.set(mk, applied);
@@ -2449,7 +2497,7 @@ export default function RendererCanvas({
               // Decay towards 0 (same constant for all modes)
               const decaySmooth = SMOOTH;
               const current = morphSmooth.get(mk) ?? 0;
-              const decayed = current + (0 - current) * decaySmooth;
+              const decayed = lab?.smooth(mk, current, 0, dt) ?? current + (0 - current) * decaySmooth;
               
               // If value is very small, set to 0 and delete to avoid accumulation
               if (Math.abs(decayed) < 0.0005) {
@@ -2927,6 +2975,7 @@ export default function RendererCanvas({
       scene.remove(characterGroup);
       sceneRef.current = null;
 
+      lab?.dispose();
       reflections.dispose();
       composer.dispose();
       bloomPass.dispose();
@@ -2950,6 +2999,11 @@ export default function RendererCanvas({
       }}
     >
       <div ref={mountRef} style={{ position: "absolute", inset: 0 }} />
+      {webglMissing && (
+        <p role="alert" style={{ position: "absolute", inset: 0, display: "grid", placeItems: "center", margin: 0, padding: 24, background: "#07070a", color: "#ddd", textAlign: "center" }}>
+          This page draws in 3D and needs WebGL, which is off or not supported in this browser.
+        </p>
+      )}
 
       {/* ✅ Visible model debug (hidden in canvas-only window + mobile) */}
       {!isCanvasOnly && (
