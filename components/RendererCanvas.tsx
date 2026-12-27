@@ -9,6 +9,7 @@ import { EffectComposer } from "three/addons/postprocessing/EffectComposer.js";
 import { RenderPass } from "three/addons/postprocessing/RenderPass.js";
 import { BypassableBloomPass } from "@/lib/render/BypassableBloomPass";
 import { pruneUnusedRig } from "@/lib/render/pruneUnusedRig";
+import { applyRealism, createStudioReflections, enableAvatarShadow, getRenderQuality, watchFrameRate } from "@/lib/render/realism";
 import { createWiggleController, type WiggleController } from "@/lib/Wiggle";
 
 // Debug logging gate: only log when explicitly enabled via localStorage
@@ -204,12 +205,16 @@ type BoneSnapshot = { pos: THREE.Vector3; quat: THREE.Quaternion; scale: THREE.V
 const DEBUG_LOAD_DETERMINISM = typeof window !== "undefined" && localStorage.getItem("spec:debugLoad") === "1";
 
 /** Takes the garments the avatar does not wear out of the scene, so they cost nothing to draw or animate. */
-function removeUnwornOutfits(root: THREE.Object3D, worn: string[]) {
+function removeUnwornOutfits(root: THREE.Object3D, worn: string[], clips: THREE.AnimationClip[]) {
   const unworn: THREE.Object3D[] = [];
   root.traverse((obj) => {
     if (obj.name.startsWith("OUTFIT-") && !worn.includes(obj.name.slice("OUTFIT-".length))) unworn.push(obj);
   });
   for (const obj of unworn) obj.removeFromParent();
+  const gone = new Set(unworn.map((obj) => obj.name));
+  for (const clip of clips) {
+    clip.tracks = clip.tracks.filter((t) => !gone.has(THREE.PropertyBinding.parseTrackName(t.name).nodeName));
+  }
 }
 
 // -----------------------------------------------------------------------------
@@ -723,12 +728,27 @@ export default function RendererCanvas({
     renderer.outputColorSpace = THREE.SRGBColorSpace;
     renderer.toneMapping = THREE.ACESFilmicToneMapping;
     renderer.toneMappingExposure = 1.0;
+    // Shadows are redrawn only in frames where a light that casts them is on (see doMainRender)
+    renderer.shadowMap.enabled = true;
+    renderer.shadowMap.type = THREE.PCFShadowMap;
+    renderer.shadowMap.autoUpdate = false;
+    const quality = getRenderQuality();
+    const reflections = createStudioReflections(renderer);
+    let setReflectionLevel: ((lightLevel: number) => void) | null = null;
 
     renderer.info.autoReset = false;
 
     rendererRef.current = renderer;
 
-    const composer = new EffectComposer(renderer);
+    // Edges are smoothed here rather than on the canvas, because the scene is drawn into this target
+    const pixelRatio0 = renderer.getPixelRatio();
+    const composer = new EffectComposer(
+      renderer,
+      new THREE.WebGLRenderTarget(w0 * pixelRatio0, h0 * pixelRatio0, { type: THREE.HalfFloatType, samples: quality.samples })
+    );
+    // A custom target makes the composer assume a pixel ratio of 1
+    composer.setPixelRatio(pixelRatio0);
+    composer.setSize(w0, h0);
     composer.addPass(new RenderPass(scene, camera));
     const bloomPass = new BypassableBloomPass(new THREE.Vector2(w0, h0), 2.5, 0.6, 0.2);
     composer.addPass(bloomPass);
@@ -766,14 +786,14 @@ export default function RendererCanvas({
     // one more resize after layout settles
     const settleRafId = requestAnimationFrame(() => applySize("post-raf resize"));
 
-    // 4-light rig: key, fill, rim, top (no shadows)
+    // 4-light rig: key, fill, rim, top. Key and top cast shadows.
     // All positions from lightingDirector.ts
     // Initialize all lights at 0 intensity (will be controlled by per-light configs)
     const key = new THREE.DirectionalLight(0xffffff, 0);
     key.name = "KeyLight";
     key.position.set(LIGHT_POSITIONS.key.x, LIGHT_POSITIONS.key.y, LIGHT_POSITIONS.key.z);
-    key.castShadow = false;
-    scene.add(key);
+    enableAvatarShadow(key, targetHeight, quality.shadowMapSize, 5);
+    scene.add(key, key.target);
 
     const fill = new THREE.DirectionalLight(0xffffff, 0);
     fill.name = "Fill";
@@ -790,8 +810,8 @@ export default function RendererCanvas({
     const top = new THREE.DirectionalLight(0xffffff, 0);
     top.name = "Top";
     top.position.set(LIGHT_POSITIONS.top.x, LIGHT_POSITIONS.top.y, LIGHT_POSITIONS.top.z);
-    top.castShadow = false;
-    scene.add(top);
+    enableAvatarShadow(top, targetHeight, quality.shadowMapSize / 2, 14);
+    scene.add(top, top.target);
 
     const ambient = new THREE.AmbientLight(0xffffff, 0);
     ambient.name = "Ambient";
@@ -1078,8 +1098,8 @@ export default function RendererCanvas({
             if (!m) continue;
             // Dispose every texture on the material, and close decoded image bitmaps
             // (they hold large amounts of memory outside the JS heap)
-            for (const texture of Object.values(m)) {
-              if (!(texture instanceof THREE.Texture)) continue;
+            for (const [slot, texture] of Object.entries(m)) {
+              if (slot === "envMap" || !(texture instanceof THREE.Texture)) continue; // envMap is shared
               texture.dispose();
               const image = texture.source?.data as { close?: () => void } | null | undefined;
               if (typeof image?.close === "function") image.close();
@@ -1397,7 +1417,7 @@ export default function RendererCanvas({
 
           gltfRoot = gltf.scene;
           const worn = currentProfileRef.current?.outfit;
-          if (worn) removeUnwornOutfits(gltfRoot, worn);
+          if (worn) removeUnwornOutfits(gltfRoot, worn, gltf.animations ?? []);
           characterGroup.add(gltfRoot);
           gltfRootForBoneLookupRef.current = gltfRoot;
           if (DEBUG_LOAD_DETERMINISM) console.log("[Load] model loaded, added to scene, loadId:", thisLoadId);
@@ -1563,6 +1583,11 @@ export default function RendererCanvas({
 
           fitToHeightAndGround(characterGroup, targetHeight);
           basePos.copy(characterGroup.position);
+
+          const materialNames = currentProfileRef.current?.materials;
+          setReflectionLevel = materialNames
+            ? applyRealism(gltfRoot, materialNames, reflections.texture, Math.min(8, renderer.capabilities.getMaxAnisotropy()))
+            : null;
 
           // Offset avatar forward (+Z) so rotation center appears 1.5% further back (-Z)
           gltfRoot.position.z = targetHeight * 0.015;
@@ -1774,7 +1799,24 @@ export default function RendererCanvas({
       }
     };
 
+    // If the machine cannot keep up: no edge smoothing, and shadows from the key light only
+    const checkFrameRate = watchFrameRate(() => {
+      for (const target of [composer.renderTarget1, composer.renderTarget2]) {
+        target.samples = 0;
+        target.dispose();
+      }
+      top.castShadow = false;
+      console.info("[RendererCanvas] Slow device: simpler picture from now on");
+    });
+
     const doMainRender = () => {
+      if (setReflectionLevel) checkFrameRate();
+      // Also once at the start: three.js needs the map to exist before anything is drawn
+      renderer.shadowMap.needsUpdate = key.intensity > 0.002 || top.intensity > 0.002 || key.shadow.map === null;
+      if (setReflectionLevel) {
+        const lit = 0.5 * key.intensity + 0.2 * fill.intensity + 0.15 * rim.intensity + 0.15 * top.intensity;
+        setReflectionLevel(Math.max(lit, 0.3 * ambient.intensity) / 1.5);
+      }
       composer.render();
       lastPolygonCount = renderer.info.render.triangles || 0;
       renderer.info.reset();
@@ -2571,7 +2613,8 @@ export default function RendererCanvas({
               if (lightId === "Top") {
                 camera.getWorldDirection(cameraForward);
                 const topPos = getTopLightPosition(smoothed, { x: cameraForward.x, y: cameraForward.y, z: cameraForward.z });
-      top.position.set(topPos[0], topPos[1], topPos[2]);
+                // Raised with its target, which sits at the middle of the avatar (see enableAvatarShadow)
+                top.position.set(topPos[0], topPos[1] + targetHeight / 2, topPos[2]);
               }
               
               // Keep light color white (no color/saturation/hue changes)
@@ -2884,6 +2927,7 @@ export default function RendererCanvas({
       scene.remove(characterGroup);
       sceneRef.current = null;
 
+      reflections.dispose();
       composer.dispose();
       bloomPass.dispose();
       renderer.dispose();

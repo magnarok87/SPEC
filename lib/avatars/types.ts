@@ -30,6 +30,9 @@ export type MorphUIControl = {
 export type AvatarProfile = {
   /** Garments worn (nodes named "OUTFIT-<name>"); the rest are left out. Not set = everything. */
   outfit?: string[];
+
+  /** Material names that get skin shading and wet-eye reflections. The first skin material is the head. */
+  materials?: { skin: string[]; eyes: string[] };
   id: string;
   label: string;
 

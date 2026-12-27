@@ -18,8 +18,9 @@ export const FEMALE_AVATAR_PROFILE: AvatarProfile = {
     male: ["Male"],
   },
 
-  // Kun styrt av bruker – ikke i dropmeny for audiometer.
   outfit: ["Tapes", "Underwear"],
+  materials: { skin: ["HEAD", "BODY", "ARM", "LEG"], eyes: ["EYE_R"] },
+  // Kun styrt av bruker – ikke i dropmeny for audiometer.
   uiMorphs: [
     { key: "Chest", label: "Chest", default: 0, excludeFromAudioOptions: true },
     { key: "Butt", label: "Butt", default: 0, excludeFromAudioOptions: true },
