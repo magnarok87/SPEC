@@ -17,8 +17,8 @@ const FEEL = {
   most: /*   metres, longest pull*/ [0.022, 0.080, 0.034],
   lift: /*   out from the body   */ [0.35, 0.45, 0.6],
   follow: /* speed while held    */ [32, 16, 28],
-  back: /*   swings/s, let go    */ [3.0, 2.0, 6.0],
-  damp: /*   1 = no after-swing  */ [0.18, 0.28, 0.5],
+  back: /*   swings/s, let go    */ [4.2, 2.0, 6.0],
+  damp: /*   1 = no after-swing  */ [0.2, 0.28, 0.5],
   lag: /*    s, edge trails      */ [0.05, 0.11, 0.03],
   stay: /*   share that lingers  */ [0.14, 0.05, 0.0],
   folds: /*  wrinkles, 0 = none  */ [1.0, 1.0, 1.0],
@@ -548,7 +548,7 @@ class Grab {
 
     const now = u.uGrabWay.value;
     if (this.held) this.rest.lerp(this.goal.clone().multiplyScalar(FEEL.stay[k]), 1 - Math.exp(-dt / 0.4));
-    else this.rest.multiplyScalar(Math.exp(-dt / 0.45));
+    else this.rest.multiplyScalar(Math.exp(-dt / (k === 0 ? 0.2 : 0.45)));
     const goal = this.held ? this.goal : this.rest;
     const pull = this.held ? FEEL.follow[k] : 2 * Math.PI * FEEL.back[k];
     const brake = this.held ? 1 : FEEL.damp[k];
