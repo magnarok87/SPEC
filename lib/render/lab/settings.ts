@@ -1,5 +1,5 @@
 /**
- * Realism lab: how the avatar is drawn and moved on computers (see docs/REALISM_LAB.md).
+ * Realism lab: how the avatar is drawn and moved (see docs/REALISM_LAB.md).
  * Every effect has its own switch, so each one can be judged against the picture without it.
  */
 
@@ -34,17 +34,17 @@ export type LabState = Record<LabEffect, boolean>;
 export const labDefaults = (): LabState =>
   Object.fromEntries(LAB_EFFECTS.map((e) => [e.id, e.on])) as LabState;
 
-/** Phones keep the smaller model and the simpler picture. Settled once, so turning or resizing changes nothing. */
+/** Phones get the same avatar with smaller pictures. Settled once, so turning or resizing changes nothing. */
 let phone: boolean | null = null;
 const isPhone = () => (phone ??= window.innerWidth <= 768 || Math.min(window.screen.width, window.screen.height) < 600);
 
 /**
- * What the avatar is drawn with. No ?lab: the defaults, or null (the earlier version) on a phone.
+ * What the avatar is drawn with. No ?lab: the defaults.
  * ?lab = the defaults with the panel, ?lab=none = all off, ?lab=eyes,wrinkles = only those, ?lab=old = the earlier version.
  */
 export function readLabState(search: string): LabState | null {
   const value = new URLSearchParams(search).get("lab");
-  if (value === "old" || (value === null && isPhone())) return null;
+  if (value === "old") return null;
   const state = labDefaults();
   if (!value || value === "1") return state;
   const wanted = new Set(value.split(","));
@@ -55,9 +55,10 @@ export function readLabState(search: string): LabState | null {
 /** The switches are only shown with ?lab in the address */
 export const labPanelWanted = (search: string) => new URLSearchParams(search).has("lab");
 
-/** The model it needs. ?labModel=today shows the lab with the model in use today. */
-export const LAB_MODEL_URL =
-  process.env.NEXT_PUBLIC_LAB_MODEL_URL ||
-  (process.env.NODE_ENV === "production"
-    ? "https://n2ua1smvdnzlzemf.public.blob.vercel-storage.com/models/Female-realism-v3.glb"
-    : "/models/Female-realism-v3.glb");
+/** The model it needs. ?labModel=today shows the lab with the model in use before. */
+export function labModelUrl(): string {
+  if (process.env.NEXT_PUBLIC_LAB_MODEL_URL) return process.env.NEXT_PUBLIC_LAB_MODEL_URL;
+  const file = isPhone() ? "Female-realism-v3-phone.glb" : "Female-realism-v3.glb";
+  const folder = process.env.NODE_ENV === "production" ? "https://n2ua1smvdnzlzemf.public.blob.vercel-storage.com" : "";
+  return `${folder}/models/${file}`;
+}

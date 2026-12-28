@@ -17,6 +17,7 @@ python build_glb.py --base Female-lossless.glb --source source.npz --work work.n
 - `source.blend`: a copy of `girl-rigged/Character_TTC01_V2.blend`
 - `work.blend`: a copy of `spec_girl_animations.blend`, the file today's GLB was exported from
 - `Character_TTC01_Textures`: the unpacked `girl-rigged/Character_TTC01_Textures.rar`
+- `--phone` makes the version for phones, `Female-realism-v3-phone.glb`: 2048 px pictures for the head, 1024 px for the rest
 - `--keep Dress` keeps the dress, for test pictures
 - `--edge 6` splits curved head edges longer than 6 mm; `0` turns it off. The build stops if splitting leaves a crack.
 - `--bulge 0.4` does the same for the body, where the curve rises more than 0.4 mm above an edge, at rest or with a slider at full. Head, body, arms and legs are split as one surface.

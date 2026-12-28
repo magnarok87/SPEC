@@ -28,6 +28,8 @@ const PORE_TILES: Record<string, number> = { HEAD: 38, BODY: 60, ARM: 60, LEG: 6
 
 export class RealismLab {
   state: LabState;
+  /** The machine cannot keep up: leaves out the light spreading in the skin, the dearest effect */
+  slow = false;
   private readonly host: LabHost;
   private readonly skin = skinUniforms();
   private readonly eye = eyeUniforms();
@@ -176,7 +178,7 @@ export class RealismLab {
       this.film.focus = Math.max(0.1, camera.position.distanceTo(target) - 0.075); // the face is in front of the axis she turns about
     }
 
-    const scatter = ready && state.scatter && key.shadow.map !== null && lit + (host.lights.get("Fill")?.intensity ?? 0) + (host.lights.get("Rim")?.intensity ?? 0) + (host.lights.get("Top")?.intensity ?? 0) > 0.002;
+    const scatter = ready && state.scatter && !this.slow && key.shadow.map !== null && lit + (host.lights.get("Fill")?.intensity ?? 0) + (host.lights.get("Rim")?.intensity ?? 0) + (host.lights.get("Top")?.intensity ?? 0) > 0.002;
     this.skin.uLabScatter.value = scatter ? 1 : 0;
     if (scatter) this.scatter!.render(renderer, host.scene, camera);
     render();

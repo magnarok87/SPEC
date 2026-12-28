@@ -25,6 +25,7 @@ for f in ("base", "source", "work", "textures", "out"):
 ap.add_argument("--keep", default="", help="garments to keep besides Tapes, Underwear and Stockings")
 ap.add_argument("--edge", type=float, default=6, help="split curved head edges longer than this, in mm. 0 = off")
 ap.add_argument("--bulge", type=float, default=0.4, help="split body edges the curve rises more than this above, in mm")
+ap.add_argument("--phone", action="store_true", help="smaller pictures: 2048 px for the head, 1024 px for the rest")
 opt = ap.parse_args()
 
 G, SRC, WORK = Reader(opt.base), np.load(opt.source), np.load(opt.work)
@@ -685,14 +686,31 @@ materials, textures, images, samplers = [], {}, {}, []
 O["samplers"] = J.get("samplers", [{}])
 
 
+def fit(im, name):
+    """The size a phone screen can show"""
+    limit = 2048 if "Head" in name else 1024
+    scale = limit / max(im.size)
+    return im.resize([round(x * scale) for x in im.size], Image.LANCZOS) if opt.phone and scale < 1 else im
+
+
 def add_texture(i):
     if i not in textures:
         t = json.loads(json.dumps(J["textures"][i]))
         def img(k):
             if k not in images:
                 im = J["images"][k]
-                images[k] = W.image(G.view(im["bufferView"]), im["mimeType"], im.get("name", ""))
+                data, kind, name = G.view(im["bufferView"]), im["mimeType"], im.get("name", "")
+                if opt.phone:
+                    whole = Image.open(io.BytesIO(data))
+                    small = fit(whole, name)
+                    f = io.BytesIO()
+                    small.save(f, "WEBP", quality=95, method=6, exact=True)
+                    data, kind = f.getvalue(), "image/webp"
+                images[k] = W.image(data, kind, name)
             return images[k]
+        if "source" in t and opt.phone:
+            t.setdefault("extensions", {}).setdefault("EXT_texture_webp", {"source": t.pop("source")})
+            t.pop("source", None)
         if "source" in t:
             t["source"] = img(t["source"])
         for e in t.get("extensions", {}).values():
@@ -720,6 +738,8 @@ def add_material(name):
 
 def new_texture(im, name, lossless=True, quality=95):
     f = io.BytesIO()
+    if opt.phone:
+        im, lossless = fit(im, "Head" if name == "Skin_Wrinkles" else name), False
     im.save(f, "WEBP", lossless=lossless, quality=100 if lossless else quality, method=6, exact=True)
     k = W.image(f.getvalue(), "image/webp", name)
     O.setdefault("textures", []).append({"sampler": 0, "extensions": {"EXT_texture_webp": {"source": k}}})

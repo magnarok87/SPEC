@@ -2,7 +2,7 @@ import * as THREE from "three";
 import type { OrbitControls } from "three/addons/controls/OrbitControls.js";
 
 /**
- * Press on the avatar with the mouse and drag, and gravity leans that way.
+ * Press on the avatar with the mouse or one finger and drag, and gravity leans that way.
  *
  * The region around the pointer sways after it like jelly and fades out into the rest of the figure. What is further
  * away follows a little later, so a slow wave runs outwards, and it all swings back when let go.
@@ -183,12 +183,16 @@ export class PullPointer {
         gl_FragColor = vec4( floor( d ) / 255.0, floor( fract( d ) * 256.0 ) / 255.0, 0.0, 1.0 );`
       );
     };
+    // Two fingers turn and zoom, wherever they are
+    if (controls) controls.touches.TWO = THREE.TOUCH.DOLLY_ROTATE;
     const el = renderer.domElement;
     const signal = this.off.signal;
     // Before OrbitControls sees it
     el.addEventListener("pointerdown", (e) => {
-      // A finger always turns the camera: the avatar fills a phone, and there is little beside it to drag
-      if (e.pointerType === "touch" || e.button !== 0 || this.held) return;
+      const touch = e.pointerType === "touch";
+      // A second finger means the camera: the avatar fills a phone, and there is little beside it to drag
+      if (touch && this.held) return this.letGo();
+      if (e.button !== 0 || this.held || (touch && !e.isPrimary)) return;
       const box = el.getBoundingClientRect();
       const hit = this.pick((e.clientX - box.left) / box.width, (e.clientY - box.top) / box.height);
       if (!hit) return;
@@ -201,7 +205,8 @@ export class PullPointer {
         up: new THREE.Vector3().setFromMatrixColumn(m, 1).multiplyScalar(-size),
       };
       pull.press(hit.at);
-      if (this.controls) this.controls.enabled = false;
+      // With touch the controls still count the fingers, so they are ready when a second one comes
+      if (this.controls) this.controls[touch ? "enableRotate" : "enabled"] = false;
       el.style.cursor = "grabbing";
     }, { signal, capture: true });
     window.addEventListener("pointermove", (e) => {
@@ -219,7 +224,7 @@ export class PullPointer {
     if (!this.held) return;
     this.held = null;
     this.pull.release();
-    if (this.controls) this.controls.enabled = true;
+    if (this.controls) this.controls.enabled = this.controls.enableRotate = true;
     this.renderer.domElement.style.cursor = "";
   }
 

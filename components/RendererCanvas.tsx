@@ -14,7 +14,7 @@ import { pruneUnusedRig } from "@/lib/render/pruneUnusedRig";
 import { applyRealism, createStudioReflections, enableAvatarShadow, getRenderQuality, watchFrameRate } from "@/lib/render/realism";
 import { createWiggleController, type WiggleController } from "@/lib/Wiggle";
 import type { RealismLab } from "@/lib/render/lab";
-import { LAB_MODEL_URL, readLabState, type LabState } from "@/lib/render/lab/settings";
+import { labModelUrl, readLabState, type LabState } from "@/lib/render/lab/settings";
 
 // Debug logging gate: only log when explicitly enabled via localStorage
 const DEV_LOGS = typeof window !== "undefined" && 
@@ -1289,7 +1289,7 @@ export default function RendererCanvas({
     if (shouldLoadModel) {
       const loader = new GLTFLoader();
       const urlToLoad = currentModelUrlRef.current;
-      let fetchUrl = labStart && !window.location.search.includes("labModel=today") ? LAB_MODEL_URL : urlToLoad;
+      let fetchUrl = labStart && !window.location.search.includes("labModel=today") ? labModelUrl() : urlToLoad;
       console.log("[RendererCanvas] ✅ Loading model:", fetchUrl);
       setDbg((d) => ({ ...d, phase: "LOADING", last: "starting GLTFLoader.load()", url: urlToLoad }));
 
@@ -1867,6 +1867,7 @@ export default function RendererCanvas({
         target.dispose();
       }
       top.castShadow = false;
+      if (lab) lab.slow = true;
       console.info("[RendererCanvas] Slow device: simpler picture from now on");
     });
 

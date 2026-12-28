@@ -1,10 +1,10 @@
 # Realism lab
 
-How the avatar is drawn and moved on computers. Phones keep the earlier version with the smaller model.
+How the avatar is drawn and moved. Phones use `Female-realism-v3-phone.glb`: the same avatar with smaller pictures.
 
 | Address | Shows |
 |---|---|
-| `/play` | Computers: the defaults, without the panel. Phones: the earlier version |
+| `/play` | The defaults, without the panel |
 | `/play?lab` | The defaults with the panel of switches, on phones too |
 | `/play?lab=none` | The new model with every effect off |
 | `/play?lab=eyes,wrinkles` | Only the named effects |
@@ -48,6 +48,6 @@ To add a move: add its name to `BODY_MOVES` and use its value in `pose()`.
 
 ## Mouse
 
-Press on the avatar and drag: the region around the pointer sways and swings back (`lib/render/gravityPull.ts`). Drag beside the avatar to move the camera. Touch always moves the camera. Points are moved by their place in the room alone, so skin and garments stay together.
+Press on the avatar and drag: the region around the pointer sways and swings back (`lib/render/gravityPull.ts`). Drag beside the avatar to move the camera. On a touch screen one finger does the same, and two fingers turn and zoom the camera. Points are moved by their place in the room alone, so skin and garments stay together.
 
 The older avatar files have stockings without the `Fitness` shape. `lib/render/borrowSkinShapes.ts` takes it from the skin when the model loads.
