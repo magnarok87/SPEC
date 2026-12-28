@@ -157,11 +157,14 @@ export class GravityPull {
   }
 }
 
-/** Presses and drags on the avatar go to the pull. Beside it, the camera works as usual. */
+/**
+ * Presses and drags on the avatar go to the pull. Beside it, the camera works as usual.
+ * With touch the camera always works as usual, and the avatar sways along: it fills a phone, and there is little beside it.
+ */
 export class PullPointer {
   private readonly target = new THREE.WebGLRenderTarget(1, 1, { generateMipmaps: false, minFilter: THREE.NearestFilter, magFilter: THREE.NearestFilter });
   private readonly picker = new THREE.MeshBasicMaterial({ side: THREE.DoubleSide, blending: THREE.NoBlending });
-  private held: { id: number; x: number; y: number; right: THREE.Vector3; up: THREE.Vector3 } | null = null;
+  private held: { id: number; x: number; y: number; size: number } | null = null;
   private readonly off = new AbortController();
 
   constructor(
@@ -183,14 +186,12 @@ export class PullPointer {
         gl_FragColor = vec4( floor( d ) / 255.0, floor( fract( d ) * 256.0 ) / 255.0, 0.0, 1.0 );`
       );
     };
-    // Two fingers turn and zoom, wherever they are
-    if (controls) controls.touches.TWO = THREE.TOUCH.DOLLY_ROTATE;
     const el = renderer.domElement;
     const signal = this.off.signal;
     // Before OrbitControls sees it
     el.addEventListener("pointerdown", (e) => {
       const touch = e.pointerType === "touch";
-      // A second finger means the camera: the avatar fills a phone, and there is little beside it to drag
+      // Two fingers only move the camera
       if (touch && this.held) return this.letGo();
       if (e.button !== 0 || this.held || (touch && !e.isPrimary)) return;
       const box = el.getBoundingClientRect();
@@ -198,20 +199,18 @@ export class PullPointer {
       if (!hit) return;
       // One pixel of the pointer, in metres at that distance
       const size = (2 * hit.depth * Math.tan(THREE.MathUtils.degToRad(camera.fov / 2))) / camera.zoom / box.height;
-      const m = camera.matrixWorld;
-      this.held = {
-        id: e.pointerId, x: e.clientX, y: e.clientY,
-        right: new THREE.Vector3().setFromMatrixColumn(m, 0).multiplyScalar(size),
-        up: new THREE.Vector3().setFromMatrixColumn(m, 1).multiplyScalar(-size),
-      };
+      this.held = { id: e.pointerId, x: e.clientX, y: e.clientY, size };
       pull.press(hit.at);
-      // With touch the controls still count the fingers, so they are ready when a second one comes
-      if (this.controls) this.controls[touch ? "enableRotate" : "enabled"] = false;
+      if (this.controls && !touch) this.controls.enabled = false;
       el.style.cursor = "grabbing";
     }, { signal, capture: true });
     window.addEventListener("pointermove", (e) => {
       const h = this.held;
-      if (h && e.pointerId === h.id) pull.drag(h.right.clone().multiplyScalar(e.clientX - h.x).addScaledVector(h.up, e.clientY - h.y));
+      if (!h || e.pointerId !== h.id) return;
+      // Seen from where the camera is now: with touch it turns meanwhile
+      const right = new THREE.Vector3().setFromMatrixColumn(camera.matrixWorld, 0);
+      const up = new THREE.Vector3().setFromMatrixColumn(camera.matrixWorld, 1);
+      pull.drag(right.multiplyScalar((e.clientX - h.x) * h.size).addScaledVector(up, (h.y - e.clientY) * h.size));
     }, { signal });
     const release = (e: PointerEvent) => {
       if (e.pointerId === this.held?.id) this.letGo();
@@ -224,7 +223,7 @@ export class PullPointer {
     if (!this.held) return;
     this.held = null;
     this.pull.release();
-    if (this.controls) this.controls.enabled = this.controls.enableRotate = true;
+    if (this.controls) this.controls.enabled = true;
     this.renderer.domElement.style.cursor = "";
   }
 

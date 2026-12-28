@@ -48,6 +48,6 @@ To add a move: add its name to `BODY_MOVES` and use its value in `pose()`.
 
 ## Mouse
 
-Press on the avatar and drag: the region around the pointer sways and swings back (`lib/render/gravityPull.ts`). Drag beside the avatar to move the camera. On a touch screen one finger does the same, and two fingers turn and zoom the camera. Points are moved by their place in the room alone, so skin and garments stay together.
+Press on the avatar and drag: the region around the pointer sways and swings back (`lib/render/gravityPull.ts`). Drag beside the avatar to move the camera. On a touch screen one finger always turns the camera, and the avatar sways along when the finger starts on it. Two fingers move and zoom. Points are moved by their place in the room alone, so skin and garments stay together.
 
 The older avatar files have stockings without the `Fitness` shape. `lib/render/borrowSkinShapes.ts` takes it from the skin when the model loads.
